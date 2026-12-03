@@ -327,3 +327,57 @@ def test_solve_qubo_large_reports_exact_value():
     xf = x.astype(float)
     assert val == pytest.approx(float(xf @ (Q @ xf)))
     assert val <= 0.0  # x = 0 already achieves 0
+
+
+# --------------------------------------------------------------- Breakout Local Search
+
+from pyqrackising import bls_refine, bls_refine_streaming, spin_glass_solver_bls  # noqa: E402
+
+_BLS_D = nx.to_numpy_array(random_weighted(18, 0.3, 11), weight="weight").astype(np.float32)
+
+
+@njit
+def _bls_func(u, v):
+    return _BLS_D[u, v]
+
+
+@pytest.mark.parametrize("is_spin_glass", [False, True])
+@pytest.mark.parametrize("rep", ["dense", "sparse", "streaming"])
+def test_bls_reaches_brute_force_optimum(is_spin_glass, rep):
+    D = _BLS_D
+    n = D.shape[0]
+    f = compute_energy if is_spin_glass else compute_cut
+    best = max(f(np.array(b, bool), D, n) for b in itertools.product([0, 1], repeat=n))
+    if rep == "dense":
+        out = bls_refine(D, is_spin_glass=is_spin_glass, cycles=300, chains=2, seed=1)
+    elif rep == "sparse":
+        out = bls_refine(sp.csr_matrix(D), is_spin_glass=is_spin_glass, cycles=300, chains=2, seed=1)
+    else:
+        out = bls_refine_streaming(_bls_func, list(range(n)), is_spin_glass=is_spin_glass, cycles=300, chains=2, seed=1)
+    bits, cut, _, energy = out
+    th = np.array([c == "1" for c in bits])
+    assert f(th, D, n) == pytest.approx(best)
+    assert cut == pytest.approx(compute_cut(th, D, n))
+    e = compute_energy(th, D, n)
+    assert energy == pytest.approx(-e if is_spin_glass else e)
+
+
+def test_bls_reproducible_and_never_worse_than_warm_start():
+    G = random_weighted(300, 0.03, 4)
+    D = nx.to_numpy_array(G, weight="weight")
+    warm = "".join("1" if b else "0" for b in np.random.default_rng(0).random(300) < 0.5)
+    w_cut = compute_cut(np.array([c == "1" for c in warm]), D, 300)
+    a = bls_refine(G, best_guess=warm, cycles=50, chains=3, seed=7)
+    b = bls_refine(G, best_guess=warm, cycles=50, chains=3, seed=7)
+    assert a[0] == b[0] and a[1] == b[1]
+    assert a[1] >= w_cut
+    assert a[1] == pytest.approx(compute_cut(np.array([c == "1" for c in a[0]]), D, 300))
+
+
+def test_spin_glass_solver_bls_pipeline_and_time_limit():
+    G = random_weighted(120, 0.05, 6)
+    t = time.perf_counter()
+    bits, cut, _, _ = spin_glass_solver_bls(G, is_spin_glass=False, bls_time_limit=1.0, quality=2, is_maxcut_gpu=False, seed=2)
+    assert time.perf_counter() - t < 60
+    D = nx.to_numpy_array(G, weight="weight")
+    assert cut == pytest.approx(compute_cut(np.array([c == "1" for c in bits]), D, 120))
