@@ -2,63 +2,97 @@ import math
 import networkx as nx
 import numpy as np
 import os
+import warnings
 from numba import njit, prange
-from scipy.sparse import lil_matrix
+from scipy.sparse import lil_matrix, csr_matrix, triu
 
 
 class OpenCLContext:
-    def __init__(self, a, b, g, d, e, f, c, q, i, j, k, l, m, n, o, p, x, y, z, w, s, t, u, v):
-        self.GRAY_NODE_LIMIT = 131072
-        self.MAX_GPU_PROC_ELEM = a
-        self.IS_OPENCL_AVAILABLE = b
-        self.work_group_size = g
-        self.dtype = d
-        self.epsilon = e
-        self.max_alloc = f
-        self.ctx = c
-        self.queue = q
-        self.calculate_cut_kernel = i
-        self.calculate_cut_sparse_kernel = j
-        self.calculate_cut_segmented_kernel = k
-        self.calculate_cut_sparse_segmented_kernel = l
-        self.single_bit_flips_kernel = m
-        self.single_bit_flips_sparse_kernel = n
-        self.single_bit_flips_segmented_kernel = o
-        self.single_bit_flips_sparse_segmented_kernel = p
-        self.double_bit_flips_kernel = x
-        self.double_bit_flips_sparse_kernel = y
-        self.double_bit_flips_segmented_kernel = z
-        self.double_bit_flips_sparse_segmented_kernel = w
-        self.gray_kernel = s
-        self.gray_segmented_kernel = t
-        self.gray_sparse_kernel = u
-        self.gray_sparse_segmented_kernel = v
+    """
+    OpenCL state, initialised lazily: creating the context and building
+    kernels.cl happens the first time a GPU code path reads a device
+    attribute (IS_OPENCL_AVAILABLE, queue, a kernel, work_group_size, ...),
+    not at import. dtype, epsilon and GRAY_NODE_LIMIT are static.
+
+    The device is chosen non-interactively: set PYOPENCL_CTX (e.g. "0" or
+    "0:1") to pick one; otherwise PyOpenCL's first device is used. If PyOpenCL
+    is missing or no device initialises, IS_OPENCL_AVAILABLE is False, one
+    warning is issued, and the solvers use their CPU paths.
+    """
+
+    GRAY_NODE_LIMIT = 131072
+
+    def __init__(self, dtype, epsilon, kernel_src):
+        self.dtype = dtype
+        self.epsilon = epsilon
+        self._kernel_src = kernel_src
+        self._initialized = False
+
+    def __getattr__(self, name):
+        # Only reached for attributes not yet set, i.e. device state before init.
+        if name.startswith("_") or self.__dict__.get("_initialized", True):
+            raise AttributeError(name)
+        self._initialize()
+        return getattr(self, name)
+
+    def _set_unavailable(self, reason):
+        self.IS_OPENCL_AVAILABLE = False
+        self.MAX_GPU_PROC_ELEM = None
+        self.work_group_size = 32
+        self.max_alloc = 0xFFFFFFFFFFFFFFFF
+        self.ctx = None
+        self.queue = None
+        for k in _KERNEL_NAMES:
+            setattr(self, k + "_kernel", None)
+        warnings.warn(reason + " PyQrackIsing will use its CPU code paths.", RuntimeWarning, stacklevel=3)
+
+    def _initialize(self):
+        self._initialized = True
+        if cl is None:
+            self._set_unavailable(
+                "PyOpenCL not installed. (If you have any OpenCL accelerator devices with available ICDs, "
+                "you might want to optionally install pyopencl.)"
+            )
+            return
+        try:
+            ctx = cl.create_some_context(interactive=False)
+            queue = cl.CommandQueue(ctx)
+            program = cl.Program(ctx, self._kernel_src + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cl")).read()).build()
+        except Exception as ex:  # no platform/ICD, build failure, ...
+            self._set_unavailable("OpenCL initialisation failed (" + type(ex).__name__ + ": " + str(ex).strip() + ").")
+            return
+        self.IS_OPENCL_AVAILABLE = True
+        self.ctx = ctx
+        self.queue = queue
+        self.MAX_GPU_PROC_ELEM = int(
+            os.getenv("PYQRACKISING_MAX_GPU_PROC_ELEM", str(ctx.devices[0].get_info(cl.device_info.MAX_COMPUTE_UNITS)))
+        )
+        for k in _KERNEL_NAMES:
+            setattr(self, k + "_kernel", getattr(program, k))
+        self.work_group_size = self.calculate_cut_kernel.get_work_group_info(
+            cl.kernel_work_group_info.PREFERRED_WORK_GROUP_SIZE_MULTIPLE, ctx.devices[0]
+        )
+        self.max_alloc = ctx.devices[0].get_info(cl.device_info.MAX_MEM_ALLOC_SIZE)
 
 
-IS_OPENCL_AVAILABLE = True
-ctx = None
-queue = None
-compute_units = None
-dtype = np.float32
-epsilon = 2**-23
-work_group_size = 32
-max_alloc = 0xFFFFFFFFFFFFFFFF
-calculate_cut_kernel = None
-calculate_cut_sparse_kernel = None
-calculate_cut_segmented_kernel = None
-calculate_cut_sparse_segmented_kernel = None
-single_bit_flips_kernel = None
-single_bit_flips_sparse_kernel = None
-single_bit_flips_segmented_kernel = None
-single_bit_flips_sparse_segmented_kernel = None
-double_bit_flips_kernel = None
-double_bit_flips_sparse_kernel = None
-double_bit_flips_segmented_kernel = None
-double_bit_flips_sparse_segmented_kernel = None
-gray_kernel = None
-gray_segmented_kernel = None
-gray_sparse_kernel = None
-gray_sparse_segmented_kernel = None
+_KERNEL_NAMES = (
+    "calculate_cut",
+    "calculate_cut_sparse",
+    "calculate_cut_segmented",
+    "calculate_cut_sparse_segmented",
+    "single_bit_flips",
+    "single_bit_flips_sparse",
+    "single_bit_flips_segmented",
+    "single_bit_flips_sparse_segmented",
+    "double_bit_flips",
+    "double_bit_flips_sparse",
+    "double_bit_flips_segmented",
+    "double_bit_flips_sparse_segmented",
+    "gray",
+    "gray_segmented",
+    "gray_sparse",
+    "gray_sparse_segmented",
+)
 
 dtype_bits = int(os.getenv("PYQRACKISING_FPPOW", "5"))
 kernel_src = ""
@@ -95,73 +129,12 @@ else:
 
 try:
     import pyopencl as cl
-    import warnings
 
     warnings.simplefilter("ignore", cl.CompilerWarning)
+except Exception:  # not installed, or a broken install: fall back to CPU paths
+    cl = None
 
-    # Pick a device (GPU if available)
-    ctx = cl.create_some_context()
-    queue = cl.CommandQueue(ctx)
-    compute_units = int(
-        os.getenv(
-            "PYQRACKISING_MAX_GPU_PROC_ELEM",
-            str(ctx.devices[0].get_info(cl.device_info.MAX_COMPUTE_UNITS)),
-        )
-    )
-
-    # Load and build OpenCL kernels
-    kernel_src += open(os.path.dirname(os.path.abspath(__file__)) + "/kernels.cl").read()
-    program = cl.Program(ctx, kernel_src).build()
-    calculate_cut_kernel = program.calculate_cut
-    calculate_cut_sparse_kernel = program.calculate_cut_sparse
-    calculate_cut_segmented_kernel = program.calculate_cut_segmented
-    calculate_cut_sparse_segmented_kernel = program.calculate_cut_sparse_segmented
-    single_bit_flips_kernel = program.single_bit_flips
-    single_bit_flips_sparse_kernel = program.single_bit_flips_sparse
-    single_bit_flips_segmented_kernel = program.single_bit_flips_segmented
-    single_bit_flips_sparse_segmented_kernel = program.single_bit_flips_sparse_segmented
-    double_bit_flips_kernel = program.double_bit_flips
-    double_bit_flips_sparse_kernel = program.double_bit_flips_sparse
-    double_bit_flips_segmented_kernel = program.double_bit_flips_segmented
-    double_bit_flips_sparse_segmented_kernel = program.double_bit_flips_sparse_segmented
-    gray_kernel = program.gray
-    gray_segmented_kernel = program.gray_segmented
-    gray_sparse_kernel = program.gray_sparse
-    gray_sparse_segmented_kernel = program.gray_sparse_segmented
-
-    work_group_size = calculate_cut_kernel.get_work_group_info(cl.kernel_work_group_info.PREFERRED_WORK_GROUP_SIZE_MULTIPLE, ctx.devices[0])
-
-    max_alloc = ctx.devices[0].get_info(cl.device_info.MAX_MEM_ALLOC_SIZE)
-except ImportError:
-    IS_OPENCL_AVAILABLE = False
-    print("PyOpenCL not installed. (If you have any OpenCL accelerator devices with available ICDs, you might want to optionally install pyopencl.)")
-
-opencl_context = OpenCLContext(
-    compute_units,
-    IS_OPENCL_AVAILABLE,
-    work_group_size,
-    dtype,
-    epsilon,
-    max_alloc,
-    ctx,
-    queue,
-    calculate_cut_kernel,
-    calculate_cut_sparse_kernel,
-    calculate_cut_segmented_kernel,
-    calculate_cut_sparse_segmented_kernel,
-    single_bit_flips_kernel,
-    single_bit_flips_sparse_kernel,
-    single_bit_flips_segmented_kernel,
-    single_bit_flips_sparse_segmented_kernel,
-    double_bit_flips_kernel,
-    double_bit_flips_sparse_kernel,
-    double_bit_flips_segmented_kernel,
-    double_bit_flips_sparse_segmented_kernel,
-    gray_kernel,
-    gray_segmented_kernel,
-    gray_sparse_kernel,
-    gray_sparse_segmented_kernel,
-)
+opencl_context = OpenCLContext(dtype, epsilon, kernel_src)
 heuristic_threshold = 24
 heuristic_threshold_sparse = 23
 
@@ -221,16 +194,23 @@ def setup_opencl(l, g, args_np, is_gray=False):
     )
 
 
+def pad_split4(flat, segment_size):
+    """Zero-pad a flat array to 4 * segment_size and split it into the four
+    equal segments the *_segmented kernels index (flat_idx / segment_size)."""
+    flat = np.ravel(flat)
+    n_shape = segment_size << 2
+    if flat.shape[0] > n_shape:
+        raise ValueError("pad_split4: array longer than 4 * segment_size")
+    if flat.shape[0] != n_shape:
+        flat = np.concatenate((flat, np.zeros(n_shape - flat.shape[0], dtype=flat.dtype)))
+    return [np.ascontiguousarray(seg) for seg in np.split(flat, 4)]
+
+
 def make_G_m_buf(G_m, is_segmented, segment_size):
     mf = cl.mem_flags
     ctx = opencl_context.ctx
     if is_segmented:
-        o_shape = G_m.shape[0] * G_m.shape[1]
-        n_shape = segment_size << 2
-        _G_m = np.reshape(G_m, (o_shape,))
-        if n_shape != o_shape:
-            np.resize(_G_m, (n_shape,))
-        G_m_segments = np.split(_G_m, 4)
+        G_m_segments = pad_split4(G_m, segment_size)
         G_m_buf = [cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=seg) for seg in G_m_segments]
     else:
         G_m_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=G_m)
@@ -244,15 +224,8 @@ def make_G_m_csr_buf(G_m, is_segmented, segment_size):
     G_rows_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=G_m.indptr)
     G_cols_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=G_m.indices)
     if is_segmented:
-        o_shape = G_m.data.shape[0]
-        n_shape = segment_size << 2
-        _G_data = np.reshape(G_m.data, (o_shape,))
-        if n_shape != o_shape:
-            np.resize(_G_data, (n_shape,))
-        G_data_segments = np.split(_G_data, 4)
+        G_data_segments = pad_split4(G_m.data, segment_size)
         G_data_buf = [cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=seg) for seg in G_data_segments]
-        _G_data = None
-        _G_data_segments = None
     else:
         G_data_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=G_m.data)
 
@@ -530,6 +503,81 @@ def binary_search(l, t):
     return len(l)
 
 
+# ---------------------------------------------------------------------------
+# Reproducible random numbers
+#
+# Numba's np.random state is per thread and is NOT seeded by np.random.seed()
+# called from Python, so solves were not reproducible. The samplers instead
+# draw from a counter-based generator keyed by (base seed, round, shot index):
+# results depend only on the seed (and, for the CPU samplers, on the chain
+# count, which defaults from os.cpu_count()), never on thread scheduling.
+# ---------------------------------------------------------------------------
+
+
+def resolve_seed(seed):
+    """Base seed for a solve. None draws one from NumPy's global generator,
+    so np.random.seed(...) in Python now also makes runs repeatable."""
+    if seed is None:
+        return int(np.random.randint(0, 2**62))
+    return int(seed) & ((1 << 62) - 1)
+
+
+@njit(cache=True)
+def rng_init(base_seed, rnd, s):
+    x = np.uint64(base_seed) ^ (np.uint64(rnd) * np.uint64(0xD1B54A32D192ED03)) ^ (np.uint64(s) * np.uint64(0x9E3779B97F4A7C15))
+    state, _ = rng_next(x)
+    return state
+
+
+@njit(cache=True)
+def rng_next(state):
+    """splitmix64: returns (new state, 64-bit output)."""
+    state = state + np.uint64(0x9E3779B97F4A7C15)
+    z = state
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return state, z ^ (z >> np.uint64(31))
+
+
+@njit(cache=True)
+def rng_uniform(state):
+    """Returns (new state, uniform float64 in [0, 1))."""
+    state, z = rng_next(state)
+    return state, float(z >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+
+
+# Dense samplers multiply weights by repulsion_base ** -G_m[node] on every pick;
+# precomputing that table once is ~6x faster. It costs one float32 n x n array
+# (the size of G_m itself), so it is skipped above this many bytes.
+REPULSION_TABLE_MAX_BYTES = int(os.getenv("PYQRACKISING_REPULSION_TABLE_MB", "2048")) << 20
+
+
+def repulsion_table(G_m, repulsion_base):
+    """(R, use_table) for the dense samplers; R is a 1x1 dummy when unused."""
+    n = G_m.shape[0]
+    if abs(1.0 - repulsion_base) <= epsilon or (n * n * 4) > REPULSION_TABLE_MAX_BYTES:
+        return np.ones((1, 1), dtype=np.float32), False
+    return np.power(np.float64(repulsion_base), -np.asarray(G_m, dtype=np.float64)).astype(np.float32), True
+
+
+def as_upper_csr(G_m):
+    """Strict upper triangle of a (scipy) adjacency matrix as sorted CSR in the
+    solver dtype: the convention the sparse kernels and energy functions use.
+    A full symmetric matrix and its upper triangle give the same graph."""
+    U = triu(csr_matrix(G_m), k=1, format="csr").astype(dtype)
+    U.eliminate_zeros()
+    U.sort_indices()
+    return U
+
+
+def symmetric_csr(G_upper):
+    """Both triangles of an upper-triangular CSR (for O(degree) neighbour loops
+    in local_search)."""
+    S = (G_upper + G_upper.T).tocsr().astype(np.float64)
+    S.sort_indices()
+    return S
+
+
 def to_scipy_sparse_upper_triangular(G, nodes, n_nodes):
     lil = lil_matrix((n_nodes, n_nodes), dtype=dtype)
     for u in range(n_nodes):
@@ -674,7 +722,11 @@ def maxcut_hamming_cdf(hamming_prob, n_qubits, J_func, degrees, quality, tot_t, 
 
 @njit(cache=True)
 def sample_mag(cum_prob):
-    p = np.random.random()
+    return sample_mag_u(cum_prob, np.random.random())
+
+
+@njit(cache=True)
+def sample_mag_u(cum_prob, p):
     m = 0
     left = 0
     right = len(cum_prob) - 1
@@ -694,10 +746,15 @@ def sample_mag(cum_prob):
 
 @njit(cache=True)
 def bit_pick(weights, n):
+    return bit_pick_u(weights, n, np.random.rand())
+
+
+@njit(cache=True)
+def bit_pick_u(weights, n, u):
     # Count available
     p = weights.sum()
     # Normalize & sample
-    p *= np.random.rand()
+    p *= u
     cum = 0.0
     node = 0
     for i in range(n):

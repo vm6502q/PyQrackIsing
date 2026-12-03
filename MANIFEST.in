@@ -1,3 +1,1 @@
-include CMakeLists.txt
-include pyqrackising/_pyqrack_ising.cpp
 include pyqrackising/kernels.cl

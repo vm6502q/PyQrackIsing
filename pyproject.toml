@@ -10,7 +10,7 @@ name = "pyqrackising"
 version = "9.16.12"
 requires-python = ">=3.8"
 description = "Fast MAXCUT, TSP, and sampling heuristics from near-ideal transverse field Ising model (TFIM)"
-readme = {file = "README.txt", content-type = "text/markdown"}
+readme = {file = "README.md", content-type = "text/markdown"}
 license = {text = "LGPL-3.0-or-later"}
 authors = [
   {name = "Dan Strano", email = "stranoj@gmail.com"}
@@ -26,6 +26,9 @@ classifiers=[
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
 ]
 dependencies=[
@@ -34,6 +37,9 @@ dependencies=[
     "numba",
     "scipy"
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [project.urls]
 Homepage = "https://github.com/vm6502q/PyQrackIsing"

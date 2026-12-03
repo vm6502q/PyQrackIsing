@@ -91,6 +91,25 @@ solution_bit_string, cut_value, node_groups, energy = spin_glass_solver(
 ```
 We also provide `spin_glass_solver_sparse(G)`, `spin_glass_solver_streaming(G_func, nodes)`, and `spin_glass_hybrid(G)` (which combines the dense TFIM-based solver with a sparse local-optimization solver). `best_guess` gives the option to seed the algorithm with a best guess as to the maximal cut (as an integer, binary string, or list of booleans). By default, `spin_glass_solver()` uses `maxcut_tfim(G)` with passed-through `quality` as `best_guess`, which typically works well, but it could be seeded with higher `maxcut_tfim()` `quality` or Goemans-Williamson, for example. `is_spin_glass` controls whether the solver optimizes for cut value or spin-glass energy. This function is designed with a sign convention for weights such that it can immediately be used as a MAXCUT solver itself: you might need to reverse the sign convention on your weights for spin glass graphs, but this is only convention. `gray_iterations` gives manual control over how many iterations are carried out of a parallel Gray-code search on `best_guess`. `gray_seed_multiple` controls how many parallel search seeds (as a multiple of your CPU thread count) are tested for the best parallel seeds, and a value of `1` will perfectly cover the search space without collision if your node count is a power of 2. `bp_scale` controls opt-in and time complexity scaling for _belief propagation_ as a competing "warm start," with `None` disabling this option completely, `1.0` representing a budget of exactly `O(n^3)` time complexity, and lesser or greater values representing a linear multiplier on that budget. `bp_damping` similarly controls belief propagation damping.
 
+### QUBO and Ising problems
+
+`solve_qubo(Q)` approximately minimizes `x^T Q x` over binary `x`, and `solve_ising(J, h)` minimizes `sum_{i<j} J_ij s_i s_j + sum_i h_i s_i` over spins `s = ±1`. Both accept a dense `numpy` array or a `scipy` sparse matrix (and then use the dense or sparse spin glass solver), pass other keyword arguments through to that solver, and return the solution with its objective value recomputed exactly in 64-bit:
+```py
+from pyqrackising import solve_qubo, solve_ising
+
+x, value = solve_qubo(Q, quality=6, seed=1)
+spins, energy = solve_ising(J, h, time_limit=60.0)
+```
+Local fields are handled exactly by one extra node coupled to every spin; `qubo_to_ising(Q)` exposes the conversion.
+
+### Reproducibility and time limits
+
+The MAXCUT and spin glass solvers take `seed=` (an integer) for reproducible results: the samplers draw from a counter-based generator keyed by seed, round and shot, so results don't depend on thread scheduling. (On the CPU path the number of sampling chains defaults from `os.cpu_count()`, so compare runs on machines with the same core count.) Without `seed`, a seed is drawn from NumPy's global generator, so `np.random.seed(...)` also makes runs repeatable. (Before, it did not reach Numba's random state.)
+
+`time_limit=` (seconds) bounds a solve: sampling and then local search stop at the deadline, between rounds or steps, and return the best solution so far.
+
+Sparse inputs given as `scipy` matrices are read as their strict upper triangle, so a full symmetric matrix and its upper triangle describe the same graph.
+
 These solvers above can be used as a "warm state" for _MaxSAT-based_ solvers or _branch-and-bound_ solvers, potentially to reach _exact_ solutions to MAXCUT:
 
 ```py
@@ -199,6 +218,10 @@ samples = generate_otoc_samples(
 
 ## Environment Variables
 
+OpenCL is initialized lazily, the first time a solver takes a GPU path (not at import). Set `PYOPENCL_CTX` (for example `0`, or `0:1` for platform 0, device 1) to choose the device; otherwise PyOpenCL's first device is used, without an interactive prompt. If PyOpenCL is missing or no device initializes, the solvers issue one warning and use their CPU paths.
+
+The dense CPU samplers precompute a table of `repulsion_base ** -weight` (one 32-bit `n x n` array, the size of the adjacency matrix), which makes sampling about 6x faster. It's skipped for graphs whose table would exceed `PYQRACKISING_REPULSION_TABLE_MB` megabytes (default `2048`).
+
 We expose an environment variable, "`PYQRACKISING_MAX_GPU_PROC_ELEM`", for OpenCL-based solvers. The default value (when the variable is not set) is queried from the OpenCL device properties. You might see performance benefit from tuning this manually to several times your device's number of "compute units" (or tune it down to reduce private memory usage).
 
 By default, PyQrackIsing expects all `numpy` floating-point array inputs to be 32-bit. If you'd like to use 64-bit, you can set environment variable `PYQRACKISING_FPPOW=6` (meaning, 2^6=64, for the "floating-point (precision) power"). The default is `5`, for 32-bit. 16-bit is stubbed out and compiles for OpenCL, but the bigger hurdle is that `numpy` on `x86_64` doesn't provide a 16-bit floating point implementation. (As author of Qrack, I could suggest to the `numpy` maintainers that open-source, IEEE-compliant software-based implementations exist for `x86_64` and other architectures, but I'm sure they're aware and likely waiting for in-compiler support.) If you're on an ARM-based architecture, there's a good chance 16-bit floating-point will work, if `numpy` uses the native hardware support.
@@ -211,6 +234,8 @@ Sometimes a solution (or at least near-solution) to a monster of a differential 
 **Special thanks to (Anthropic) Claude, for helping better connect the theory and implementation to theoretical treatment of Gibbs states!**
 
 **Special thanks to (OpenAI GPT) "Elara," for help on the model and converting the original Python scripts to PyBind11, Numba, and PyOpenCL!**
+
+**The December 2026 maintenance patch was written by (Anthropic) Claude (Opus 5.5):** the shared gain-based local search (`local_search.py`) behind the dense, sparse and streaming spin glass solvers; reproducible `seed`s, `time_limit`s, `solve_qubo`/`solve_ising`, lazy OpenCL initialization, the repulsion table, the `tests/` suite, and fixes for the double-flip search, Gray-code accounting, small-graph spin-glass brute force, segmented GPU uploads and OpenCL argument types.
 
 We reduce transverse field Ising model for globally uniform `J` and `h` parameters from a `2^n`-dimensional problem to an `(n+1)`-dimensional (heuristic but near-exact) form that suffers from no Trotter error. Upon noticing most time steps for parameters in a [TFIM experiment published by Quantinuum](https://arxiv.org/abs/2503.20870) had roughly a quarter to a third (or thereabouts) of their marginal probability in `|0>` state, it became obvious that transition to and from `|0>` state should dominate the mechanics, at least far from mean-field equilibrium. Further, the first transition therefore tends to be to or from any state with Hamming weight of 1 (in other words, 1 bit set to 1 and the rest reset to 0, or `n` bits set for Hamming weight of `n`). Further, on a torus, probability of all states with Hamming weight of 1 would tend to be exactly symmetric. Assuming approximate symmetry in every respective Hamming weight, the requirement for the overall probability to converge to 1.0 or 100% in the limit of an infinite-dimensional Hilbert space suggests that Hamming weight marginal probability could be distributed like a geometric series. A small correction to exact symmetry should be made to favor _magnetic_ closeness of "like" bits to "unlike" bits (that is, geometric closeness on the torus of "0" bits to "1" bits), but this does not affect average global magnetization. Adding an oscillation component with angular frequency proportional to `J`, we find excellent agreement with Trotterization with a very small time step, for R^2 (coefficient of determination) of normalized marginal probability distribution of ideal Trotterized simulation as described by the `(n+1)`-dimensional approximate model, as well as for R^2 and RMSE (root-mean-square error) of global magnetization curve values.
 

@@ -7,7 +7,7 @@ with open(README_PATH) as readme_file:
 
 setup(
     name="pyqrackising",
-    version="9.16.12",
+    version="9.17.0",
     author="Dan Strano",
     author_email="stranoj@gmail.com",
     description="Fast MAXCUT, TSP, and sampling heuristics from near-ideal transverse field Ising model (TFIM)",
@@ -23,6 +23,9 @@ setup(
         "Programming Language :: Python :: 3.8",
         "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
         "Topic :: Scientific/Engineering",
     ],
     packages=["pyqrackising"],

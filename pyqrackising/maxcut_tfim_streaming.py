@@ -2,6 +2,7 @@ import networkx as nx
 import numpy as np
 from numba import njit, prange
 import os
+import time
 
 from .maxcut_tfim_util import (
     compute_cut_streaming,
@@ -13,8 +14,11 @@ from .maxcut_tfim_util import (
     init_thresholds,
     maxcut_hamming_cdf,
     opencl_context,
-    sample_mag,
-    bit_pick,
+    bit_pick_u,
+    resolve_seed,
+    rng_init,
+    rng_uniform,
+    sample_mag_u,
 )
 
 
@@ -39,7 +43,7 @@ def update_repulsion_choice(G_func, nodes, weights, n, node, repulsion_base):
 
 # Written by Elara (OpenAI custom GPT) and improved by Dan Strano
 @njit(cache=True)
-def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s):
+def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng):
     """
     Pick m nodes out of n with repulsion bias:
     - High-degree nodes are already less likely
@@ -57,22 +61,45 @@ def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s):
     update_repulsion_choice(G_func, nodes, weights, n, node, repulsion_base)
 
     for _ in range(1, m - 1):
-        node = bit_pick(weights, n)
+        rng, u = rng_uniform(rng)
+        node = bit_pick_u(weights, n, u)
         update_repulsion_choice(G_func, nodes, weights, n, node, repulsion_base)
 
-    node = bit_pick(weights, n)
+    rng, u = rng_uniform(rng)
+    node = bit_pick_u(weights, n, u)
     weights[node] = 0.0
 
     return weights == 0.0
 
 
 @njit(parallel=True, cache=True)
-def sample_measurement(G_func, nodes, shots, thread_count, thresholds, n, repulsion_base, is_spin_glass):
+def sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies):
+    for i in prange(thread_count):
+        s_offset = i * shot_segment
+        for j in range(shot_segment):
+            s = s_offset + j
+            rng = rng_init(base_seed, rnd, s)
+
+            # First dimension: Hamming weight
+            rng, u = rng_uniform(rng)
+            m = sample_mag_u(thresholds, u)
+
+            # Second dimension: permutation within Hamming weight
+            sample = local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng)
+            energy = compute_cut_diff_between_streaming(solutions[i], sample, G_func, nodes, n)
+
+            if energy > 0.0:
+                energies[i] += energy
+                solutions[i] = sample
+
+
+def sample_measurement(G_func, nodes, shots, thread_count, thresholds, n, repulsion_base, is_spin_glass, base_seed, deadline):
+    # Rounds run from Python so a time limit can stop between them.
     shot_segment = (max(1, shots >> 1) + thread_count - 1) // thread_count
     shots = shot_segment * thread_count
 
     solutions = np.zeros((thread_count, n), dtype=np.bool_)
-    best_solution = solutions[0]
+    best_solution = solutions[0].copy()
     if is_spin_glass:
         best_energy = compute_energy_streaming(best_solution, G_func, nodes, n)
         energies = np.full(thread_count, best_energy, dtype=dtype)
@@ -80,25 +107,13 @@ def sample_measurement(G_func, nodes, shots, thread_count, thresholds, n, repuls
         best_energy = 0.0
         energies = np.zeros(thread_count, dtype=dtype)
 
+    rnd = 0
     improved = True
-    while improved:
+    while improved and (rnd == 0 or time.perf_counter() < deadline):
         improved = False
 
-        for i in prange(thread_count):
-            s_offset = i * shot_segment
-            for j in range(shot_segment):
-                s = s_offset + j
-
-                # First dimension: Hamming weight
-                m = sample_mag(thresholds)
-
-                # Second dimension: permutation within Hamming weight
-                sample = local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s)
-                energy = compute_cut_diff_between_streaming(solutions[i], sample, G_func, nodes, n)
-
-                if energy > 0.0:
-                    energies[i] += energy
-                    solutions[i] = sample
+        sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies)
+        rnd += 1
 
         best_index = np.argmax(energies)
         energy = energies[best_index]
@@ -202,7 +217,7 @@ def exact_spin_glass(G_func, n):
             bi = (mask >> i) & 1
             for j in range(i + 1, n):
                 val = G_func(i, j)
-                cut += val if bi == ((mask >> j) & 1) else -val
+                cut += -val if bi == ((mask >> j) & 1) else val  # spin-glass energy: +w across the cut (was reversed)
         if cut > max_cut:
             max_cut = cut
             best_mask = mask
@@ -224,8 +239,11 @@ def maxcut_tfim_streaming(
     anneal_t=None,
     anneal_h=None,
     repulsion_base=None,
+    seed=None,
+    time_limit=None,
 ):
-    wgs = opencl_context.work_group_size
+    """seed, time_limit: as for maxcut_tfim."""
+    deadline = float("inf") if time_limit is None else time.perf_counter() + time_limit
     n_qubits = len(nodes)
 
     if n_qubits < heuristic_threshold:
@@ -264,7 +282,9 @@ def maxcut_tfim_streaming(
     degrees = None
     J_eff = None
 
-    best_solution, best_value = sample_measurement(G_func, nodes, shots, thread_count, cum_prob, n_qubits, repulsion_base, is_spin_glass)
+    best_solution, best_value = sample_measurement(
+        G_func, nodes, shots, thread_count, cum_prob, n_qubits, repulsion_base, is_spin_glass, resolve_seed(seed), deadline
+    )
 
     bit_string, l, r = get_cut(best_solution, nodes, n_qubits)
 

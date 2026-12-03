@@ -13,11 +13,15 @@ from .maxcut_tfim_util import (
     opencl_context,
     setup_opencl,
     to_scipy_sparse_upper_triangular,
+    as_upper_csr,
+    symmetric_csr,
 )
+from .local_search import local_search
 import networkx as nx
 import numpy as np
 from numba import njit, prange
 import os
+import time
 
 
 IS_OPENCL_AVAILABLE = True
@@ -28,184 +32,7 @@ except ImportError:
 
 
 dtype = opencl_context.dtype
-wgs = opencl_context.work_group_size
 gnl = opencl_context.GRAY_NODE_LIMIT
-
-
-@njit(parallel=True, cache=True)
-def run_single_bit_flips(best_theta, is_spin_glass, G_data, G_rows, G_cols):
-    n = len(best_theta)
-
-    energies = np.empty(n, dtype=dtype)
-
-    if is_spin_glass:
-        for i in prange(n):
-            state = best_theta.copy()
-            state[i] = not state[i]
-            energies[i] = compute_energy_sparse(state, G_data, G_rows, G_cols, n)
-    else:
-        for i in prange(n):
-            state = best_theta.copy()
-            state[i] = not state[i]
-            energies[i] = compute_cut_sparse(state, G_data, G_rows, G_cols, n)
-
-    best_index = np.argmax(energies)
-    best_energy = energies[best_index]
-    best_state = best_theta.copy()
-    best_state[best_index] = not best_state[best_index]
-
-    return best_energy, best_state
-
-
-@njit(parallel=True, cache=True)
-def run_double_bit_flips(best_theta, is_spin_glass, G_data, G_rows, G_cols, thread_count):
-    n = len(best_theta)
-    combo_count = (n * (n - 1)) // 2
-    thread_batch = (combo_count + thread_count - 1) // thread_count
-
-    states = np.empty((thread_count, n), dtype=np.bool_)
-    energies = np.empty(thread_count, dtype=dtype)
-
-    if is_spin_glass:
-        for t in prange(thread_count):
-            s = int(t)
-            while s < combo_count:
-                c = int(s)
-                i = int(0)
-                lcv = int(n - 1)
-                while c >= lcv:
-                    c -= lcv
-                    i += 1
-                    lcv -= 1
-                    if not lcv:
-                        break
-                j = int(c + i + 1)
-
-                state = best_theta.copy()
-                state[i] = not state[i]
-                state[j] = not state[j]
-
-                states[t], energies[t] = state, compute_energy_sparse(state, G_data, G_rows, G_cols, n)
-
-                s += thread_batch
-    else:
-        for t in prange(thread_count):
-            s = int(t)
-            while s < combo_count:
-                c = int(s)
-                i = int(0)
-                lcv = int(n - 1)
-                while c >= lcv:
-                    c -= lcv
-                    i += 1
-                    lcv -= 1
-                    if not lcv:
-                        break
-                j = int(c + i + 1)
-
-                state = best_theta.copy()
-                state[i] = not state[i]
-                state[j] = not state[j]
-
-                states[t], energies[t] = state, compute_cut_sparse(state, G_data, G_rows, G_cols, n)
-
-                s += thread_batch
-
-    best_index = np.argmax(energies)
-    best_energy = energies[best_index]
-    best_state = states[best_index]
-
-    return best_energy, best_state
-
-
-@njit(parallel=True, cache=True)
-def pick_gray_seeds(best_theta, thread_count, gray_seed_multiple, G_data, G_rows, G_cols, n, is_spin_glass):
-    blocks = (n + 63) >> 6
-    block_size = thread_count * gray_seed_multiple
-    seed_count = block_size * blocks
-
-    seeds = np.empty((seed_count, n), dtype=np.bool_)
-    energies = np.empty(seed_count, dtype=dtype)
-
-    if is_spin_glass:
-        for s in prange(seed_count):
-            i = s % block_size
-            offset = (s // block_size) << 6
-            seed = gray_mutation(i, best_theta, offset)
-            energies[s] = compute_energy_sparse(seed, G_data, G_rows, G_cols, n)
-            seeds[s] = seed
-    else:
-        for s in prange(seed_count):
-            i = s % block_size
-            offset = (s // block_size) << 6
-            seed = gray_mutation(i, best_theta, offset)
-            energies[s] = compute_cut_sparse(seed, G_data, G_rows, G_cols, n)
-            seeds[s] = seed
-
-    indices = np.argpartition(energies, -thread_count)[-thread_count:]
-    indices = indices[np.argsort(energies[indices])[::-1]]
-    best_seeds = np.empty((thread_count, n), dtype=np.bool_)
-    best_energies = np.empty(thread_count, dtype=dtype)
-    for i in prange(thread_count):
-        idx = indices[i]
-        best_seeds[i] = seeds[idx]
-        best_energies[i] = energies[idx]
-
-    return best_seeds, best_energies
-
-
-@njit(parallel=True, cache=True)
-def run_gray_optimization(
-    best_theta,
-    iterators,
-    energies,
-    gray_iterations,
-    thread_count,
-    is_spin_glass,
-    G_data,
-    G_rows,
-    G_cols,
-):
-    n = len(best_theta)
-    thread_iterations = (gray_iterations + thread_count - 1) // thread_count
-    blocks = (n + 63) >> 6
-
-    if is_spin_glass:
-        for i in prange(thread_count):
-            iterator = iterators[i]
-            best_energy = energies[i]
-            for curr_idx in range(thread_iterations):
-                for block in range(blocks):
-                    flip_bit = gray_code_next(iterator, curr_idx, block << 6)
-                    energy = compute_energy_sparse(iterator, G_data, G_rows, G_cols, n)
-                    if energy > best_energy:
-                        best_energy = energy
-                    else:
-                        # Revert iterator
-                        iterator[flip_bit] = not iterator[flip_bit]
-                if best_energy > energies[i]:
-                    energies[i] = best_energy
-    else:
-        for i in prange(thread_count):
-            iterator = iterators[i]
-            best_energy = energies[i]
-            for curr_idx in range(thread_iterations):
-                for block in range(blocks):
-                    flip_bit = gray_code_next(iterator, curr_idx, block << 6)
-                    energy = compute_cut_sparse(iterator, G_data, G_rows, G_cols, n)
-                    if energy > best_energy:
-                        best_energy = energy
-                    else:
-                        # Revert iterator
-                        iterator[flip_bit] = not iterator[flip_bit]
-                if best_energy > energies[i]:
-                    energies[i] = best_energy
-
-    best_index = np.argmax(energies)
-    best_energy = energies[best_index]
-    best_state = iterators[best_index]
-
-    return best_energy, best_state
 
 
 def run_bit_flips_opencl(
@@ -529,12 +356,17 @@ def spin_glass_solver_sparse(
     gray_seed_multiple=None,
     bp_scale=None,
     bp_damping=0.5,
+    seed=None,
+    time_limit=None,
 ):
     """
     Spin glass / MaxCut solver with optional belief propagation warm-start.
 
     Parameters
     ----------
+    seed, time_limit : as for spin_glass_solver.
+        A scipy input matrix is read as its strict upper triangle (a full
+        symmetric matrix gives the same graph).
     bp_scale : float or None
         Controls BP iteration count as int(bp_scale * n_qubits).
         Default None disables BP. Set to 1.0 to enable with O(n*m) cost
@@ -545,6 +377,8 @@ def spin_glass_solver_sparse(
         convergence on dense or heavily frustrated graphs.
     """
     dtype = opencl_context.dtype
+    deadline = float("inf") if time_limit is None else time.perf_counter() + time_limit
+    remaining = lambda: None if time_limit is None else max(0.0, deadline - time.perf_counter())
     nodes = None
     n_qubits = 0
     G_m = None
@@ -555,7 +389,7 @@ def spin_glass_solver_sparse(
     else:
         n_qubits = G.shape[0]
         nodes = list(range(n_qubits))
-        G_m = G
+        G_m = as_upper_csr(G)
 
     if n_qubits < 3:
         if n_qubits == 0:
@@ -603,6 +437,8 @@ def spin_glass_solver_sparse(
                 repulsion_base=repulsion_base,
                 is_maxcut_gpu=is_maxcut_gpu,
                 is_nested=True,
+                seed=seed,
+                time_limit=remaining(),
             )
             # Keep whichever of BP or sampling gave the better cut
             bp_energy = (
@@ -630,6 +466,8 @@ def spin_glass_solver_sparse(
                 repulsion_base=repulsion_base,
                 is_maxcut_gpu=is_maxcut_gpu,
                 is_nested=True,
+                seed=seed,
+                time_limit=remaining(),
             )
 
     best_theta = np.array([b == "1" for b in list(bitstring)], dtype=np.bool_)
@@ -657,24 +495,24 @@ def spin_glass_solver_sparse(
     if gray_seed_multiple is None:
         gray_seed_multiple = max(2, os.cpu_count())
 
-    is_opencl = is_maxcut_gpu and IS_OPENCL_AVAILABLE
+    is_opencl = is_maxcut_gpu and opencl_context.IS_OPENCL_AVAILABLE
 
     if is_opencl:
         segment_size = (G_m.data.shape[0] + 3) >> 2
         is_segmented = (G_m.data.nbytes << 1) > opencl_context.max_alloc
         G_data_buf, G_rows_buf, G_cols_buf = make_G_m_csr_buf(G_m, is_segmented, segment_size)
 
-        local_work_group_size = min(wgs, n_qubits)
+        local_work_group_size = min(opencl_context.work_group_size, n_qubits)
         global_work_group_size = n_qubits
         opencl_args = setup_opencl(
             local_work_group_size,
             global_work_group_size,
-            np.array([n_qubits, is_spin_glass, segment_size]),
+            np.array([n_qubits, is_spin_glass, segment_size], dtype=np.int32),  # kernels read __constant int*
         )
 
         if is_segmented:
-            single_bit_flips_kernel = opencl_context.single_bit_sparse_flips_segmented_kernel
-            double_bit_flips_kernel = opencl_context.double_bit_sparse_flips_segmented_kernel
+            single_bit_flips_kernel = opencl_context.single_bit_flips_sparse_segmented_kernel
+            double_bit_flips_kernel = opencl_context.double_bit_flips_sparse_segmented_kernel
         else:
             single_bit_flips_kernel = opencl_context.single_bit_flips_sparse_kernel
             double_bit_flips_kernel = opencl_context.double_bit_flips_sparse_kernel
@@ -690,175 +528,84 @@ def spin_glass_solver_sparse(
                         is_spin_glass,
                         (gray_iterations + gray_work_group_size - 1) // gray_work_group_size,
                         segment_size,
-                    ]
+                    ],
+                    dtype=np.int32,  # kernels read __constant int*
                 ),
                 True,
             )
             gray_kernel = opencl_context.gray_sparse_segmented_kernel if is_segmented else opencl_context.gray_sparse_kernel
 
-    thread_count = gray_seed_multiple
-    improved = True
-    while improved:
-        improved = False
+    def value_of(theta):
+        if is_spin_glass:
+            return compute_energy_sparse(theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
+        return compute_cut_sparse(theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
 
-        # Single bit flips with O(n^2)
-        if is_opencl:
-            theta_buf = make_best_theta_buf(best_theta)
+    gpu_single = gpu_double = gpu_gray = None
+    if is_opencl:
+        # The sparse kernels report absolute values; the shared driver works in gains.
+        theta_cache = {}
+
+        def theta_buf_for(theta):
+            if ("theta" not in theta_cache) or not np.array_equal(theta_cache["theta"], theta):
+                theta_cache["theta"] = theta.copy()
+                theta_cache["buf"] = make_best_theta_buf(theta)
+            return theta_cache["buf"]
+
+        def gpu_flips(is_double, kernel, theta):
+            base_value = value_of(theta)
             energy, state = run_bit_flips_opencl(
-                False,
+                is_double,
                 n_qubits,
-                single_bit_flips_kernel,
-                max_energy,
-                best_theta,
-                theta_buf,
+                kernel,
+                base_value,
+                theta,
+                theta_buf_for(theta),
                 G_data_buf,
                 G_rows_buf,
                 G_cols_buf,
                 is_segmented,
                 *opencl_args,
             )
-        else:
-            energy, state = run_single_bit_flips(best_theta, is_spin_glass, G_m.data, G_m.indptr, G_m.indices)
-        if energy > max_energy:
-            max_energy = energy
-            best_theta = state
-            improved = True
-            continue
+            return energy - base_value, state
 
-        # Double bit flips with O(n^3)
-        if is_opencl:
-            # theta_buf has not changed
-            energy, state = run_bit_flips_opencl(
-                True,
-                n_qubits,
-                double_bit_flips_kernel,
-                max_energy,
-                best_theta,
-                theta_buf,
-                G_data_buf,
-                G_rows_buf,
-                G_cols_buf,
-                is_segmented,
-                *opencl_args,
-            )
-        else:
-            energy, state = run_double_bit_flips(best_theta, is_spin_glass, G_m.data, G_m.indptr, G_m.indices, thread_count)
-        if energy > max_energy:
-            max_energy = energy
-            best_theta = state
-            improved = True
-            continue
+        gpu_single = lambda theta: gpu_flips(False, single_bit_flips_kernel, theta)
+        gpu_double = lambda theta: gpu_flips(True, double_bit_flips_kernel, theta)
 
-        if is_opencl and (n_qubits <= gnl):
-            theta_buf_64 = make_best_theta_buf_64(best_theta)
-            energy, state = run_gray_search_opencl(
-                n_qubits,
-                gray_kernel,
-                max_energy,
-                best_theta,
-                theta_buf_64,
-                G_data_buf,
-                G_rows_buf,
-                G_cols_buf,
-                is_segmented,
-                *gray_args,
-            )
-        else:
-            # Gray code with default O(n^3)
-            iterators, energies = pick_gray_seeds(
-                best_theta,
-                thread_count,
-                gray_seed_multiple,
-                G_m.data,
-                G_m.indptr,
-                G_m.indices,
-                n_qubits,
-                is_spin_glass,
-            )
-            energy, state = energies[0], iterators[0]
-            if energy > max_energy:
-                max_energy = energy
-                best_theta = state
-                improved = True
-                continue
+        if n_qubits <= gnl:
 
-            energy, state = run_gray_optimization(
-                best_theta,
-                iterators,
-                energies,
-                gray_iterations,
-                thread_count,
-                is_spin_glass,
-                G_m.data,
-                G_m.indptr,
-                G_m.indices,
-            )
-        if energy > max_energy:
-            max_energy = energy
-            best_theta = state
-            improved = True
-            continue
+            def gpu_gray(theta):
+                base_value = value_of(theta)
+                energy, state = run_gray_search_opencl(
+                    n_qubits,
+                    gray_kernel,
+                    base_value,
+                    theta,
+                    make_best_theta_buf_64(theta),
+                    G_data_buf,
+                    G_rows_buf,
+                    G_cols_buf,
+                    is_segmented,
+                    *gray_args,
+                )
+                return energy - base_value, state
 
-        # Post-reheat phase
-        reheat_theta = state.copy()
-        reheat_energy = energy
-
-        # Single bit flips with O(n^2)
-        if is_opencl:
-            theta_buf = make_best_theta_buf(reheat_theta)
-            energy, state = run_bit_flips_opencl(
-                False,
-                n_qubits,
-                single_bit_flips_kernel,
-                max_energy,
-                reheat_theta,
-                theta_buf,
-                G_data_buf,
-                G_rows_buf,
-                G_cols_buf,
-                is_segmented,
-                *opencl_args,
-            )
-        else:
-            energy, state = run_single_bit_flips(reheat_theta, is_spin_glass, G_m.data, G_m.indptr, G_m.indices)
-        if energy > max_energy:
-            max_energy = energy
-            best_theta = state
-            improved = True
-            continue
-
-        if energy > reheat_energy:
-            reheat_theta = state.copy()
-
-        # Double bit flips with O(n^3)
-        if is_opencl:
-            # theta_buf has not changed
-            energy, state = run_bit_flips_opencl(
-                True,
-                n_qubits,
-                double_bit_flips_kernel,
-                max_energy,
-                reheat_theta,
-                theta_buf,
-                G_data_buf,
-                G_rows_buf,
-                G_cols_buf,
-                is_segmented,
-                *opencl_args,
-            )
-        else:
-            energy, state = run_double_bit_flips(reheat_theta, is_spin_glass, G_m.data, G_m.indptr, G_m.indices, thread_count)
-        if energy > max_energy:
-            max_energy = energy
-            best_theta = state
-            improved = True
+    S = symmetric_csr(G_m)
+    best_theta = local_search(
+        best_theta,
+        is_spin_glass,
+        (None, S.data, S.indptr, S.indices, None, None),
+        gray_iterations,
+        gray_seed_multiple,
+        deadline,
+        gpu_single,
+        gpu_double,
+        gpu_gray,
+    )
 
     bitstring, l, r = get_cut(best_theta, nodes, n_qubits)
-    if is_spin_glass:
-        cut_value = compute_cut_sparse(best_theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
-        min_energy = -max_energy
-    else:
-        cut_value = max_energy
-        min_energy = compute_energy_sparse(best_theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
+    # Report values recomputed from the returned bits.
+    cut_value = compute_cut_sparse(best_theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
+    energy = compute_energy_sparse(best_theta, G_m.data, G_m.indptr, G_m.indices, n_qubits)
+    min_energy = -energy if is_spin_glass else energy
 
     return bitstring, float(cut_value), (l, r), float(min_energy)

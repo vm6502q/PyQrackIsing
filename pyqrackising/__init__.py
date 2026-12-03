@@ -19,3 +19,4 @@ from .solve_maxcut_exact_streaming import solve_maxcut_exact_streaming
 from .solve_maxcut_bnb import solve_maxcut_bnb
 from .solve_maxcut_bnb_sparse import solve_maxcut_bnb_sparse
 from .solve_maxcut_bnb_streaming import solve_maxcut_bnb_streaming
+from .solve_qubo import solve_qubo, solve_ising, qubo_to_ising
