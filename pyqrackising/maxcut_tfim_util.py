@@ -603,10 +603,29 @@ def init_theta(h_mult, n_qubits, J_eff, degrees):
     return theta
 
 
+@njit(cache=True)
+def binomial_pmf(n, p):
+    """[C(n, k) p^k (1 - p)^(n - k) for k = 0..n], computed in log space so it
+    neither overflows (math.comb(n, k) exceeds float range from n ~ 1030) nor
+    wraps (int64 binomials, from n ~ 60). Underflowing tails become 0."""
+    out = np.zeros(n + 1, dtype=np.float64)
+    if p <= 0.0:
+        out[0] = 1.0
+        return out
+    if p >= 1.0:
+        out[n] = 1.0
+        return out
+    lp = math.log(p)
+    lq = math.log1p(-p)
+    lgn = math.lgamma(n + 1.0)
+    for k in range(n + 1):
+        out[k] = math.exp(lgn - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0) + k * lp + (n - k) * lq)
+    return out
+
+
 def init_thresholds(n_qubits, theta=0.0):
-    n_bias = n_qubits + 1
     p = (1.0 - np.sin(theta)) / 2.0
-    return np.array([math.comb(n_qubits, k) * (p ** k * (1.0 - p) ** (n_qubits - k)) for k in range(n_bias)])
+    return binomial_pmf(int(n_qubits), float(p))
 
 
 @njit(cache=True)
@@ -774,6 +793,10 @@ def gray_code_next(state, curr_idx, offset):
     curr = curr ^ (curr >> 1)
     diff = prev ^ curr
     flip_bit = int(np.log2(diff)) + offset
+    if flip_bit >= state.shape[0]:
+        # Past the end of a partial last block (n not a multiple of 64):
+        # flip nothing. (This used to write out of bounds.)
+        return -1
     state[flip_bit] = not state[flip_bit]
 
     return flip_bit
@@ -781,11 +804,17 @@ def gray_code_next(state, curr_idx, offset):
 
 @njit(cache=True)
 def gray_mutation(index, seed_bits, offset):
-    """Apply Gray-code-indexed bit flips to a seed bitstring."""
+    """Apply Gray-code-indexed bit flips to a seed bitstring, within the
+    64-bit block at offset (counted from the end of the bitstring)."""
     n = seed_bits.shape[0]
     gray = index ^ (index >> 1)
     bits = seed_bits.copy()
-    for i in range(n):
-        bits[n - offset - 1 - i] ^= (gray >> i) & 1
+    # Only the block's 64 bits: shifting by >= 64 is undefined in LLVM, and a
+    # negative index would wrap around to the other end of the array.
+    for i in range(64):
+        j = n - offset - 1 - i
+        if j < 0:
+            break
+        bits[j] ^= (gray >> i) & 1
 
     return bits

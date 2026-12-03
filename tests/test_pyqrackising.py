@@ -168,6 +168,29 @@ def test_small_spin_glass_exact_path_finds_the_optimum(solver):
     assert compute_energy(th, D, 12) == pytest.approx(best)
 
 
+def test_gray_helpers_stay_in_bounds_for_partial_last_block():
+    # n = 70: the last 64-bit block holds only 6 bits. gray_code_next used to
+    # flip index offset + log2(diff) >= n (an out-of-bounds write; it crashed
+    # spin_glass_solver_hybrid on G22), and gray_mutation shifted by >= 64.
+    from pyqrackising.maxcut_tfim_util import gray_code_next, gray_mutation
+    state = np.zeros(70, np.bool_)
+    assert gray_code_next(state, 63, 64) == -1 and not state.any()  # would flip bit 70
+    assert gray_code_next(state, 0, 64) == 64 and state[64]
+    rng = np.random.default_rng(0)
+    seed_bits = rng.random(70) < 0.5
+    for idx in (0, 1, 5, 2**40 + 3, 2**62 - 1):
+        for offset in (0, 64):
+            got = gray_mutation(idx, seed_bits, offset)
+            ref = seed_bits.copy()
+            g = idx ^ (idx >> 1)
+            for i in range(64):
+                j = 70 - offset - 1 - i
+                if j < 0:
+                    break
+                ref[j] ^= bool((g >> i) & 1)
+            assert np.array_equal(got, ref)
+
+
 # --------------------------------------------------------------- gain-based sparse local search
 
 @pytest.mark.parametrize("is_spin_glass", [False, True])

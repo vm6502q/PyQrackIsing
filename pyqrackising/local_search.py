@@ -294,6 +294,8 @@ def gray_optimization(iterators, deltas, gray_iterations, is_spin_glass, A, data
         for curr_idx in range(thread_iterations):
             for block in range(blocks):
                 flip_bit = gray_code_next(iterator, curr_idx, block << 6)
+                if flip_bit < 0:
+                    continue  # past the end of a partial last block
                 # gain of the flip just made = -(gain of flipping it back)
                 d = -scale * flip_gain(flip_bit, iterator, A, data, rows, cols, G_func, nodes)
                 if d > 0.0:

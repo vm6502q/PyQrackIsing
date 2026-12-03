@@ -35,7 +35,7 @@ thermalizing upward, rather than starting in the paramagnetic phase.
 Authors: Claude (Anthropic), Elara (OpenAI custom GPT), and D. Strano
 """
 
-from .maxcut_tfim_util import probability_by_hamming_weight, sample_mag, opencl_context
+from .maxcut_tfim_util import binomial_pmf, probability_by_hamming_weight, sample_mag, opencl_context
 import itertools
 import math
 import random
@@ -198,9 +198,7 @@ def fix_cdf(hamming_prob):
 def get_tfim_hamming_distribution(J=-1.0, h=2.0, z=4, theta=0.174532925199432957, t=5, n_qubits=56, omega=1.5 * np.pi):
     if abs(t) <= epsilon:
         p = (1.0 - np.cos(theta)) / 2.0
-        bias = np.empty(n_qubits + 1, dtype=np.float64)
-        for k in range(n_qubits + 1):
-            bias[k] = comb(n_qubits, k) * (p**k) * ((1.0 - p) ** (n_qubits - k))
+        bias = binomial_pmf(n_qubits, p)  # (int64 comb() wrapped around from n ~ 60)
 
         return bias / bias.sum()
 
