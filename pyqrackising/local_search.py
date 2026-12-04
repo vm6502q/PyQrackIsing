@@ -30,7 +30,7 @@
 import time
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 from numba.core import types
 from numba.extending import overload
 
@@ -238,23 +238,102 @@ def best_double_flip(state, is_spin_glass, A, data, rows, cols, G_func, nodes):
     return (2.0 if is_spin_glass else 1.0) * best_val, out
 
 
+# Memory-bounded variants (dense and streaming rows, i.e. "complete"
+# representations): no n-length float array is allocated. gain_block bounds
+# how many nodes' gains are held at once; the exhaustive pair search then
+# recomputes gains block by block, ~ n / (2 gain_block) extra O(n^2) passes.
+
+
 @njit(parallel=True, cache=True)
-def pick_gray_seeds(state, thread_count, gray_seed_multiple, is_spin_glass, A, data, rows, cols, G_func, nodes):
-    """Gray-code mutations of state (64-bit blocks); returns the best
-    thread_count of them and their gains relative to state, best first."""
+def _gains_range(state, i0, i1, out, A, data, rows, cols, G_func, nodes):
+    for q in prange(i1 - i0):
+        out[q] = flip_gain(i0 + q, state, A, data, rows, cols, G_func, nodes)
+
+
+@njit(parallel=True, cache=True)
+def best_single_flip_blocked(state, is_spin_glass, A, data, rows, cols, G_func, nodes):
+    """best_single_flip without the gain vector: O(threads) extra memory."""
     n = state.shape[0]
-    blocks = (n + 63) >> 6
-    block_size = thread_count * gray_seed_multiple
-    seed_count = block_size * blocks
+    T = max(1, min(get_num_threads(), n))
+    per = (n + T - 1) // T
+    bv = np.full(T, -np.inf)
+    bi = np.zeros(T, dtype=np.int64)
+    for t in prange(T):
+        for i in range(t * per, min(n, (t + 1) * per)):
+            gi = flip_gain(i, state, A, data, rows, cols, G_func, nodes)
+            if gi > bv[t]:
+                bv[t] = gi
+                bi[t] = i
+    b = np.argmax(bv)
+    out = state.copy()
+    out[bi[b]] = not out[bi[b]]
+    return (2.0 if is_spin_glass else 1.0) * bv[b], out
+
+
+@njit(parallel=True, cache=True)
+def _pair_block(state, gI, gJ, I0, I1, J0, J1, row_best, row_j, A, data, rows, cols, G_func, nodes):
+    for q in prange(I1 - I0):
+        i = I0 + q
+        bi = state[i]
+        gi = gI[q]
+        rb = -np.inf
+        rj = -1
+        for j in range(max(J0, i + 1), J1):
+            w = pair_weight(i, j, A, data, rows, cols, G_func, nodes)
+            val = gi + gJ[j - J0] - (2.0 * w if bi == state[j] else -2.0 * w)
+            if val > rb:
+                rb = val
+                rj = j
+        row_best[q] = rb
+        row_j[q] = rj
+
+
+@njit(cache=True)
+def best_double_flip_blocked(state, is_spin_glass, gain_block, A, data, rows, cols, G_func, nodes):
+    """best_double_flip over all pairs, holding at most 2 * gain_block gains
+    (plus O(gain_block) row bests). Dense / streaming representations only."""
+    n = state.shape[0]
+    Bk = max(1, min(gain_block, n))
+    gI = np.empty(Bk, dtype=np.float64)
+    gJ = np.empty(Bk, dtype=np.float64)
+    row_best = np.empty(Bk, dtype=np.float64)
+    row_j = np.empty(Bk, dtype=np.int64)
+    best_val = -np.inf
+    best_i = -1
+    best_j = -1
+    for I0 in range(0, n, Bk):
+        I1 = min(n, I0 + Bk)
+        _gains_range(state, I0, I1, gI, A, data, rows, cols, G_func, nodes)
+        for J0 in range(I0, n, Bk):
+            J1 = min(n, J0 + Bk)
+            if J0 == I0:
+                gJ[: J1 - J0] = gI[: J1 - J0]
+            else:
+                _gains_range(state, J0, J1, gJ, A, data, rows, cols, G_func, nodes)
+            _pair_block(state, gI, gJ, I0, I1, J0, J1, row_best, row_j, A, data, rows, cols, G_func, nodes)
+            for q in range(I1 - I0):
+                if row_best[q] > best_val:
+                    best_val = row_best[q]
+                    best_i = I0 + q
+                    best_j = row_j[q]
+    out = state.copy()
+    if best_j >= 0:
+        out[best_i] = not out[best_i]
+        out[best_j] = not out[best_j]
+    else:
+        best_val = 0.0
+    return (2.0 if is_spin_glass else 1.0) * best_val, out
+
+
+@njit(parallel=True, cache=True)
+def _gray_seed_deltas(state, s0, s1, block_size, is_spin_glass, A, data, rows, cols, G_func, nodes):
+    """Gains of Gray-code seeds s0 .. s1-1 relative to state (no seeds kept)."""
+    n = state.shape[0]
     scale = 2.0 if is_spin_glass else 1.0
-
-    seeds = np.empty((seed_count, n), dtype=np.bool_)
-    deltas = np.empty(seed_count, dtype=np.float64)
-
-    for s in prange(seed_count):
-        i = s % block_size
-        offset = (s // block_size) << 6
-        seed = gray_mutation(i, state, offset)
+    out = np.empty(s1 - s0, dtype=np.float64)
+    for q in prange(s1 - s0):
+        s = s0 + q
+        seed = gray_mutation(s % block_size, state, (s // block_size) << 6)
         # apply the mutation one bit at a time, summing single-flip gains
         work = state.copy()
         d = 0.0
@@ -262,18 +341,44 @@ def pick_gray_seeds(state, thread_count, gray_seed_multiple, is_spin_glass, A, d
             if seed[k] != state[k]:
                 d += flip_gain(k, work, A, data, rows, cols, G_func, nodes)
                 work[k] = not work[k]
-        deltas[s] = scale * d
-        seeds[s] = seed
+        out[q] = scale * d
+    return out
 
+
+@njit(cache=True)
+def pick_gray_seeds(state, thread_count, gray_seed_multiple, is_spin_glass, A, data, rows, cols, G_func, nodes):
+    """Gray-code mutations of state (64-bit blocks); returns the best
+    thread_count of them and their gains relative to state, best first.
+
+    Seeds are scored in chunks keeping only a running top-thread_count, and
+    the winners are regenerated from their indices, so memory is O(n) rather
+    than the seed_count x n matrix (~ thread_count^2 n^2 / 64 bytes) of
+    keeping every candidate.
+    """
+    n = state.shape[0]
+    blocks = (n + 63) >> 6
+    block_size = thread_count * gray_seed_multiple
+    seed_count = block_size * blocks
     tc = min(thread_count, seed_count)
-    indices = np.argsort(-deltas)[:tc]
-    best_seeds = np.empty((tc, n), dtype=np.bool_)
-    best_deltas = np.empty(tc, dtype=np.float64)
-    for i in range(tc):
-        best_seeds[i] = seeds[indices[i]]
-        best_deltas[i] = deltas[indices[i]]
+    chunk = max(4 * tc, 4096)
 
-    return best_seeds, best_deltas
+    top_idx = np.empty(0, dtype=np.int64)
+    top_val = np.empty(0, dtype=np.float64)
+    for s0 in range(0, seed_count, chunk):
+        s1 = min(seed_count, s0 + chunk)
+        d = _gray_seed_deltas(state, s0, s1, block_size, is_spin_glass, A, data, rows, cols, G_func, nodes)
+        cand_idx = np.concatenate((top_idx, np.arange(s0, s1)))
+        cand_val = np.concatenate((top_val, d))
+        order = np.argsort(-cand_val, kind="mergesort")[:tc]  # stable: ties keep the lower index
+        top_idx = cand_idx[order]
+        top_val = cand_val[order]
+
+    best_seeds = np.empty((tc, n), dtype=np.bool_)
+    for i in range(tc):
+        s = top_idx[i]
+        best_seeds[i] = gray_mutation(s % block_size, state, (s // block_size) << 6)
+
+    return best_seeds, top_val.copy()
 
 
 @njit(parallel=True, cache=True)
@@ -323,6 +428,7 @@ def local_search(
     gpu_single=None,
     gpu_double=None,
     gpu_gray=None,
+    gain_block=None,
 ):
     """
     The solvers' cascade: single flips, then double flips, then a Gray-code
@@ -333,18 +439,28 @@ def local_search(
     graph = (A, data, rows, cols, G_func, nodes) as described at the top.
     gpu_* are optional callables theta -> (gain, new theta) that replace the
     CPU kernels (gpu_gray may be None, e.g. above the GPU Gray node limit).
+    gain_block (dense / streaming only): None keeps full n-length gain
+    vectors; an int bounds the gains held at once (see *_blocked above).
     Returns the final state.
     """
     A, data, rows, cols, G_func, nodes = graph
+    if gain_block is not None:
+        if A is None and G_func is None:
+            raise ValueError("gain_block applies to dense and streaming graphs only")
+        gain_block = max(1, int(gain_block))
 
     def single(theta):
         if gpu_single is not None:
             return gpu_single(theta)
+        if gain_block is not None:
+            return best_single_flip_blocked(theta, is_spin_glass, A, data, rows, cols, G_func, nodes)
         return best_single_flip(theta, is_spin_glass, A, data, rows, cols, G_func, nodes)
 
     def double(theta):
         if gpu_double is not None:
             return gpu_double(theta)
+        if gain_block is not None:
+            return best_double_flip_blocked(theta, is_spin_glass, gain_block, A, data, rows, cols, G_func, nodes)
         return best_double_flip(theta, is_spin_glass, A, data, rows, cols, G_func, nodes)
 
     thread_count = gray_seed_multiple

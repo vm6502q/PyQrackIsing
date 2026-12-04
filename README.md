@@ -119,6 +119,8 @@ The MAXCUT and spin glass solvers take `seed=` (an integer) for reproducible res
 
 `time_limit=` (seconds) bounds a solve: sampling and then local search stop at the deadline, between rounds or steps, and return the best solution so far.
 
+For very large streaming problems, `spin_glass_solver_streaming(..., gain_block=B)` bounds the local search's memory: it holds the single-flip gains of at most `B` nodes at a time instead of a full gain vector (8 bytes per node), at the cost of about `n / (2 B)` extra passes in the exhaustive double-flip search. The local search's other per-node memory is a few boolean states per thread.
+
 Sparse inputs given as `scipy` matrices are read as their strict upper triangle, so a full symmetric matrix and its upper triangle describe the same graph.
 
 These solvers above can be used as a "warm state" for _MaxSAT-based_ solvers or _branch-and-bound_ solvers, potentially to reach _exact_ solutions to MAXCUT:

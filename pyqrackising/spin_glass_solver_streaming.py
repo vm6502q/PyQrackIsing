@@ -158,6 +158,7 @@ def spin_glass_solver_streaming(
     bp_damping=0.5,
     seed=None,
     time_limit=None,
+    gain_block=None,
 ):
     """
     Streaming spin glass / MaxCut solver with optional belief propagation warm-start.
@@ -165,6 +166,11 @@ def spin_glass_solver_streaming(
     Parameters
     ----------
     seed, time_limit : as for spin_glass_solver.
+    gain_block : None (default) keeps the local search's single-flip gain
+        vector (8 bytes per node, fastest). An int holds at most that many
+        nodes' gains at a time, so no n-length float array is allocated;
+        the exhaustive double-flip search then costs ~ n / (2 gain_block)
+        extra passes of O(n^2) weight evaluations.
     bp_scale : float or None
         Controls BP iteration count as int(bp_scale * n_qubits).
         Default None disables BP. Set to 1.0 to enable with O(n*m) cost
@@ -283,6 +289,7 @@ def spin_glass_solver_streaming(
         gray_iterations,
         gray_seed_multiple,
         deadline,
+        gain_block=gain_block,
     )
 
     bitstring, l, r = get_cut(best_theta, nodes, n_qubits)

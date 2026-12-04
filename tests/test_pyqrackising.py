@@ -381,3 +381,58 @@ def test_spin_glass_solver_bls_pipeline_and_time_limit():
     assert time.perf_counter() - t < 60
     D = nx.to_numpy_array(G, weight="weight")
     assert cut == pytest.approx(compute_cut(np.array([c == "1" for c in bits]), D, 120))
+
+
+# --------------------------------------------------------------- memory-bounded local search
+
+_LEAN_D = np.random.default_rng(21).normal(size=(37, 37))
+_LEAN_D = np.triu(_LEAN_D * (np.random.default_rng(22).random((37, 37)) < 0.3), 1)
+_LEAN_D = (_LEAN_D + _LEAN_D.T).astype(np.float64)
+
+
+@njit
+def _lean_func(u, v):
+    return _LEAN_D[u, v]
+
+
+@pytest.mark.parametrize("is_spin_glass", [False, True])
+@pytest.mark.parametrize("block", [1, 7, 37, 1000])
+@pytest.mark.parametrize("rep", ["dense", "streaming"])
+def test_blocked_gain_kernels_match_cached_and_brute_force(is_spin_glass, block, rep):
+    D = _LEAN_D
+    n = D.shape[0]
+    graph = (D, None, None, None, None, None) if rep == "dense" else (None, None, None, None, _lean_func, np.arange(n))
+    theta = np.random.default_rng(block).random(n) < 0.5
+    value = (lambda t: compute_energy(t, D, n)) if is_spin_glass else (lambda t: compute_cut(t, D, n))
+    v0 = value(theta)
+    e1, s1 = ls.best_single_flip(theta, is_spin_glass, *graph)
+    b1, t1 = ls.best_single_flip_blocked(theta, is_spin_glass, *graph)
+    e2, s2 = ls.best_double_flip(theta, is_spin_glass, *graph)
+    b2, t2 = ls.best_double_flip_blocked(theta, is_spin_glass, block, *graph)
+    best2 = max(value(np.where(np.isin(np.arange(n), [i, j]), ~theta, theta)) for i in range(n) for j in range(i + 1, n)) - v0
+    assert b1 == pytest.approx(e1) and value(t1) - v0 == pytest.approx(b1, abs=1e-9)
+    assert b2 == pytest.approx(e2) and b2 == pytest.approx(best2, abs=1e-9)
+    assert value(t2) - v0 == pytest.approx(b2, abs=1e-9)
+
+
+@pytest.mark.parametrize("n,tc,mult", [(70, 4, 2), (1100, 16, 16)])  # the second needs two chunks
+def test_chunked_gray_seed_selection_matches_full_ranking(n, tc, mult):
+    G = random_weighted(n, 6.0 / n, 3)
+    S = symmetric_csr(as_upper_csr(nx.to_scipy_sparse_array(G, weight="weight")))
+    graph = (None, S.data, S.indptr, S.indices, None, None)
+    theta = np.random.default_rng(1).random(n) < 0.5
+    seeds, deltas = ls.pick_gray_seeds(theta, tc, mult, False, *graph)
+    block_size = tc * mult
+    seed_count = block_size * ((n + 63) >> 6)
+    all_d = ls._gray_seed_deltas(theta, 0, seed_count, block_size, False, *graph)
+    assert np.allclose(deltas, np.sort(all_d)[::-1][:tc])
+    D = nx.to_numpy_array(G, weight="weight")
+    for sd, d in zip(seeds, deltas):
+        assert compute_cut(sd, D, n) - compute_cut(theta, D, n) == pytest.approx(d, abs=1e-6)
+
+
+def test_streaming_solver_gain_block_reproduces_cached_solve():
+    nodes = list(range(_LEAN_D.shape[0] + 0))
+    a = spin_glass_solver_streaming(_lean_func, nodes, quality=2, seed=4, is_spin_glass=True)
+    b = spin_glass_solver_streaming(_lean_func, nodes, quality=2, seed=4, is_spin_glass=True, gain_block=5)
+    assert a[0] == b[0] and a[3] == pytest.approx(b[3])
