@@ -1,5 +1,6 @@
 from .maxcut_tfim_util import binary_search, opencl_context, to_scipy_sparse_upper_triangular
 from .spin_glass_solver import spin_glass_solver
+from .breakout_local_search import bls_refine
 from concurrent.futures import ProcessPoolExecutor
 import itertools
 import networkx as nx
@@ -512,6 +513,354 @@ def local_search_symmetric(path, G, neighbor_lists, k_neighbors, fix_first, fix_
     return [x for x in p], path_length(p, G)
 
 
+# Iterated local search (Lourenco, Martin & Stuetzle; double-bridge kick of Martin, Otto & Felten), with
+# neighbour-list 2-opt and Or-opt driven by a don't-look queue (Bentley; Johnson & McGeoch), so that after
+# a kick only the cities whose edges changed are re-examined.
+#
+# Path conventions are those of local_search_symmetric: a closed tour stores its start at both ends
+# (fix_first = fix_last = True); otherwise fix_first / fix_last pin the path's first / last city.
+#
+# Authors: Claude (Anthropic) and D. Strano
+
+
+@njit(cache=True)
+def _ils_rev_delta(p, G, l, r):
+    # Length change from reversing p[l..r] (inclusive).
+    n = len(p)
+    d = 0.0
+    if l > 0:
+        d += G[p[l - 1], p[r]] - G[p[l - 1], p[l]]
+    if r < n - 1:
+        d += G[p[l], p[r + 1]] - G[p[r], p[r + 1]]
+    return d
+
+
+@njit(cache=True)
+def _ils_push(node, queue, in_q, q_tail):
+    if not in_q[node]:
+        in_q[node] = True
+        queue[q_tail % len(queue)] = node
+        q_tail += 1
+    return q_tail
+
+
+@njit(cache=True)
+def _ils_local_search(p, pos, G, nl, K, lo_min, hi_max, is_dup, queue, in_q, q_head, q_tail, eps, lohi):
+    # Process the don't-look queue until empty. Returns the total length change (<= 0), and widens
+    # [lohi[0], lohi[1]] to cover every position it changed.
+    # lo_min..hi_max is the range of positions that may move. is_dup: p[0] == p[n-1] (closed tour).
+    n = len(p)
+    total = 0.0
+    while q_head < q_tail:
+        a = queue[q_head % len(queue)]
+        q_head += 1
+        in_q[a] = False
+
+        n_ia = 1
+        ia0 = pos[a]
+        ia1 = -1
+        if is_dup and (a == p[0]):
+            n_ia = 2
+            ia0 = 0
+            ia1 = n - 1
+
+        improved = False
+        # ---- 2-opt: make c a neighbour of a ----
+        for ii in range(n_ia):
+            i = ia0 if ii == 0 else ia1
+            for orient in range(2):
+                # orient 0: replace edge (a, succ); orient 1: replace edge (pred, a)
+                if orient == 0:
+                    has_b = i < n - 1
+                    b = p[i + 1] if has_b else -1
+                else:
+                    has_b = i > 0
+                    b = p[i - 1] if has_b else -1
+                g_ab = G[a, b] if has_b else np.inf
+                for t in range(K):
+                    c = nl[a, t]
+                    if c == a:
+                        continue
+                    if G[a, c] >= g_ab:
+                        break
+                    n_jc = 1
+                    jc0 = pos[c]
+                    if jc0 < 0:
+                        continue  # c is not on this path (sub-path search with global neighbour lists)
+                    if is_dup and (c == p[0]):
+                        n_jc = 2
+                        jc0 = 0
+                    for jj in range(n_jc):
+                        j = jc0 if jj == 0 else n - 1
+                        if orient == 0:
+                            if j > i + 1:
+                                l = i + 1
+                                r = j
+                            elif j < i:
+                                l = j + 1
+                                r = i
+                            else:
+                                continue
+                        else:
+                            if j < i - 1:
+                                l = j
+                                r = i - 1
+                            elif j > i:
+                                l = i
+                                r = j - 1
+                            else:
+                                continue
+                        if (l >= r) or (l < lo_min) or (r > hi_max):
+                            continue
+                        d = _ils_rev_delta(p, G, l, r)
+                        if d < -eps:
+                            if l > 0:
+                                q_tail = _ils_push(p[l - 1], queue, in_q, q_tail)
+                            if r < n - 1:
+                                q_tail = _ils_push(p[r + 1], queue, in_q, q_tail)
+                            q_tail = _ils_push(p[l], queue, in_q, q_tail)
+                            q_tail = _ils_push(p[r], queue, in_q, q_tail)
+                            lo = l
+                            hi = r
+                            while lo < hi:
+                                tmp = p[lo]
+                                p[lo] = p[hi]
+                                p[hi] = tmp
+                                lo += 1
+                                hi -= 1
+                            for x in range(l, r + 1):
+                                pos[p[x]] = x
+                            lohi[0] = min(lohi[0], l)
+                            lohi[1] = max(lohi[1], r)
+                            total += d
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+        if improved:
+            q_tail = _ils_push(a, queue, in_q, q_tail)
+            continue
+
+        # ---- Or-opt: move a run of 1-3 interior cities that starts or ends at a ----
+        if is_dup and (a == p[0]):
+            continue
+        ia = pos[a]
+        best_d = -eps
+        best_s = -1
+        best_e = -1
+        best_k = -1
+        best_rev = False
+        for L in range(1, 4):
+            for side in range(2):
+                if side == 0:
+                    s = ia
+                    e = ia + L - 1
+                else:
+                    if L == 1:
+                        continue
+                    s = ia - L + 1
+                    e = ia
+                if (s < 1) or (e > n - 2):
+                    continue
+                st = p[s]
+                en = p[e]
+                prv = p[s - 1]
+                nxt = p[e + 1]
+                gain = G[prv, st] + G[en, nxt] - G[prv, nxt]
+                if gain <= eps:
+                    continue
+                for end_sel in range(2):
+                    x = st if end_sel == 0 else en
+                    for t in range(K):
+                        c = nl[x, t]
+                        if c == x:
+                            continue
+                        n_jc = 1
+                        jc0 = pos[c]
+                        if jc0 < 0:
+                            continue
+                        if is_dup and (c == p[0]):
+                            n_jc = 2
+                            jc0 = 0
+                        for jj in range(n_jc):
+                            j = jc0 if jj == 0 else n - 1
+                            if (j >= s) and (j <= e):
+                                continue
+                            for side_c in range(2):
+                                # side_c 0: insert between c and its successor; 1: between predecessor and c
+                                if side_c == 0:
+                                    if j + 1 > n - 1:
+                                        continue
+                                    k = j + 1
+                                else:
+                                    if j < 1:
+                                        continue
+                                    k = j
+                                if (k >= s) and (k <= e + 1):
+                                    continue
+                                u = p[k - 1]
+                                v = p[k]
+                                d_fwd = G[u, st] + G[en, v] - G[u, v] - gain
+                                d_rev = G[u, en] + G[st, v] - G[u, v] - gain
+                                if d_fwd < best_d:
+                                    best_d = d_fwd
+                                    best_s = s
+                                    best_e = e
+                                    best_k = k
+                                    best_rev = False
+                                if d_rev < best_d:
+                                    best_d = d_rev
+                                    best_s = s
+                                    best_e = e
+                                    best_k = k
+                                    best_rev = True
+        if best_s < 0:
+            continue
+        s = best_s
+        e = best_e
+        k = best_k
+        L = e - s + 1
+        q_tail = _ils_push(p[s - 1], queue, in_q, q_tail)
+        q_tail = _ils_push(p[e + 1], queue, in_q, q_tail)
+        q_tail = _ils_push(p[s], queue, in_q, q_tail)
+        q_tail = _ils_push(p[e], queue, in_q, q_tail)
+        q_tail = _ils_push(p[k - 1], queue, in_q, q_tail)
+        q_tail = _ils_push(p[k], queue, in_q, q_tail)
+        seg = p[s : e + 1].copy()
+        if best_rev:
+            seg = seg[::-1].copy()
+        if k < s:
+            # shift p[k .. s-1] right by L, place segment at k
+            for x in range(s - 1, k - 1, -1):
+                p[x + L] = p[x]
+            for x in range(L):
+                p[k + x] = seg[x]
+            lo = k
+            hi = e
+        else:
+            # k > e + 1: shift p[e+1 .. k-1] left by L, place segment ending at k-1
+            for x in range(e + 1, k):
+                p[x - L] = p[x]
+            for x in range(L):
+                p[k - L + x] = seg[x]
+            lo = s
+            hi = k - 1
+        for x in range(lo, hi + 1):
+            pos[p[x]] = x
+        lohi[0] = min(lohi[0], lo)
+        lohi[1] = max(lohi[1], hi)
+        total += best_d
+    return total
+
+
+@njit(cache=True)
+def iterated_local_search_symmetric(path, G, neighbor_lists, n_kicks, fix_first, fix_last, max_segment, focus):
+    """
+    Iterated local search: from the current best path, apply a double-bridge kick (a 4-opt move that 2-opt
+    and 3-opt cannot undo in one step), re-optimise with neighbour-list 2-opt and Or-opt driven by a
+    don't-look queue, and keep the result when it is no longer than the best. n_kicks kicks are tried
+    (n_kicks = 0: only the initial neighbour-list local search).
+    The kick keeps p[0] and p[n-1] in place, so fixed ends and a closed tour's duplicated start are respected.
+    max_segment bounds the lengths of the two kicked segments (a local kick); <= 0 means unbounded.
+    focus: cities (int64 array; empty for none) near which every kick is placed, e.g. the cities along the
+    cut between two stitched halves, where the joined tour is most likely suboptimal.
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    n = len(path)
+    best = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        best[i] = path[i]
+    if n < 8:
+        # Too short for a double-bridge kick: plain local search.
+        return local_search_symmetric(best, G, neighbor_lists, neighbor_lists.shape[1], fix_first, fix_last)
+
+    is_dup = best[0] == best[n - 1]
+    lo_min = 1 if fix_first else 0
+    hi_max = (n - 2) if fix_last else (n - 1)
+    K = neighbor_lists.shape[1]
+
+    # Index space of G (the path may be a sub-path of a larger instance; neighbours off the path are skipped).
+    n_city = G.shape[0]
+
+    scale = 0.0
+    for i in range(n - 1):
+        scale += abs(G[best[i], best[i + 1]])
+    eps = 1e-12 * (scale / (n - 1) + 1.0)
+
+    queue = np.empty(n_city + 1, dtype=np.int64)
+    in_q = np.zeros(n_city, dtype=np.bool_)
+    lohi = np.empty(2, dtype=np.int64)
+
+    # Bring the starting path to a local optimum of these neighbourhoods.
+    pos = np.full(n_city, -1, dtype=np.int64)
+    for i in range(n - 1, -1, -1):
+        pos[best[i]] = i
+    q_tail = 0
+    for i in range(n):
+        q_tail = _ils_push(best[i], queue, in_q, q_tail)
+    lohi[0] = n
+    lohi[1] = -1
+    _ils_local_search(best, pos, G, neighbor_lists, K, lo_min, hi_max, is_dup, queue, in_q, 0, q_tail, eps, lohi)
+
+    p = best.copy()
+    # Cut points 1 <= i < j < k <= n-1 keep p[0] (in A) and p[n-1] (in D) where they are.
+    span = n - 1
+    seg_max = max_segment if max_segment > 0 else n
+    n_focus = len(focus)
+    for _ in range(n_kicks):
+        if n_focus > 0:
+            # first cut a short way before a focus city's position
+            i = pos[focus[np.random.randint(0, n_focus)]] - np.random.randint(0, seg_max)
+            if i < 1:
+                i = 1
+            elif i > span - 2:
+                i = span - 2
+        else:
+            i = 1 + np.random.randint(0, span - 2)
+        lb = min(seg_max, span - i - 1)
+        j = i + 1 + np.random.randint(0, lb)
+        lc = min(seg_max, span - j)
+        k = j + 1 + np.random.randint(0, lc)
+        # Positions i..k-1 move: they must lie in the movable range.
+        if (i < lo_min) or (k - 1 > hi_max):
+            continue
+        d = G[p[i - 1], p[j]] + G[p[k - 1], p[i]] + G[p[j - 1], p[k]]
+        d -= G[p[i - 1], p[i]] + G[p[j - 1], p[j]] + G[p[k - 1], p[k]]
+        q_tail = 0
+        for x in (p[i - 1], p[i], p[j - 1], p[j], p[k - 1], p[k]):
+            q_tail = _ils_push(x, queue, in_q, q_tail)
+        B = p[i:j].copy()
+        C = p[j:k].copy()
+        lc_ = k - j
+        for x in range(lc_):
+            p[i + x] = C[x]
+        for x in range(j - i):
+            p[i + lc_ + x] = B[x]
+        for x in range(i, k):
+            pos[p[x]] = x
+        lohi[0] = i
+        lohi[1] = k - 1
+        d += _ils_local_search(p, pos, G, neighbor_lists, K, lo_min, hi_max, is_dup, queue, in_q, 0, q_tail, eps, lohi)
+        lo = lohi[0]
+        hi = lohi[1]
+        if d <= eps:
+            # Accept (no longer than the best): copy the changed range into best.
+            for x in range(lo, hi + 1):
+                best[x] = p[x]
+        else:
+            # Reject: restore the changed range from best.
+            for x in range(lo, hi + 1):
+                p[x] = best[x]
+                pos[p[x]] = x
+
+    return [x for x in best], path_length(best, G)
+
+
 @njit(cache=True)
 def init_G_a_b(G_m, a, b):
     n_a_nodes = len(a)
@@ -667,6 +1016,79 @@ def monte_carlo_loop(n_nodes):
 
 # Elara suggested replacing base-case handling with her brute-force solver
 @njit(cache=True)
+def tsp_bruteforce_inplace(G_m, is_cyclic, start=-1, end=-1):
+    """
+    Exact brute force for small n, enumerating permutations in place (Heap's algorithm) rather than taking a
+    Python list of permutation tuples, which numba must type-check element by element on every call.
+    Cyclic: city 0 is fixed first (rotations are equivalent); returns the closed tour [0, ..., 0], and
+    start / end are ignored. Open path: start / end (>= 0) pin the first / last city.
+    Valid for asymmetric G_m too (each permutation is scored in its own direction).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    n = G_m.shape[0]
+    head = 0 if is_cyclic else start
+    tail = -1 if is_cyclic else end
+    m = n - (1 if head >= 0 else 0) - (1 if (tail >= 0 and tail != head) else 0)
+    a = np.empty(m, dtype=np.int64)
+    k = 0
+    for x in range(n):
+        if (x != head) and (x != tail):
+            a[k] = x
+            k += 1
+    c = np.zeros(m, dtype=np.int64)
+    best = a.copy()
+    best_weight = np.inf
+    first = True
+    i = 0
+    while True:
+        if first:
+            first = False
+        else:
+            # advance to the next permutation
+            while i < m:
+                if c[i] < i:
+                    if i & 1:
+                        t = a[c[i]]
+                        a[c[i]] = a[i]
+                        a[i] = t
+                    else:
+                        t = a[0]
+                        a[0] = a[i]
+                        a[i] = t
+                    c[i] += 1
+                    i = 0
+                    break
+                c[i] = 0
+                i += 1
+            if i >= m:
+                break
+        w = 0.0
+        for k in range(m - 1):
+            w += G_m[a[k], a[k + 1]]
+        if m > 0:
+            if head >= 0:
+                w += G_m[head, a[0]]
+            if is_cyclic:
+                w += G_m[a[m - 1], 0]
+            elif tail >= 0:
+                w += G_m[a[m - 1], tail]
+        elif (head >= 0) and (tail >= 0):
+            w += G_m[head, tail]
+        if w < best_weight:
+            best_weight = w
+            best[:] = a
+    path = [int(x) for x in best]
+    if head >= 0:
+        path = [head] + path
+    if is_cyclic:
+        path = path + [0]
+    elif tail >= 0:
+        path = path + [tail]
+    return path, best_weight
+
+
+@njit(cache=True)
 def tsp_bruteforce_cyclic(G_m, perms):
     """
     Brute-force TSP solver for small n.
@@ -750,10 +1172,10 @@ def tsp_symmetric_brute_force_driver(G_m, n_nodes, nodes, is_cyclic):
         w_021 = G_m[0, 1] + G_m[0, 2]
         w_120 = G_m[0, 2] + G_m[1, 2]
 
-        if w_012 >= w_021 and w_012 >= w_120:
+        if w_012 <= w_021 and w_012 <= w_120:  # shortest of the three paths
             return (nodes, w_012)
 
-        if w_021 >= w_012 and w_021 >= w_120:
+        if w_021 <= w_012 and w_021 <= w_120:
             return ([nodes[1], nodes[0], nodes[2]], w_021)
 
         return ([nodes[0], nodes[2], nodes[1]], w_120)
@@ -779,6 +1201,11 @@ def nearest_neighbor_lists(G_m, k_neighbors):
     return out.tolist()
 
 
+def default_ils_kicks(n_nodes):
+    """Default iterated-local-search budget: kicks scale with the number of cities. ils_kicks=0 disables it."""
+    return 100 * n_nodes
+
+
 @njit(cache=True)
 def tsp_symmetric_driver(
     G_m,
@@ -795,6 +1222,7 @@ def tsp_symmetric_driver(
     c,
     neighbor_lists,
     is_parallel,
+    ils_kicks,
 ):
     path_a = [a[x] for x in sol_a[0]]
     path_b = [b[x] for x in sol_b[0]]
@@ -830,7 +1258,13 @@ def tsp_symmetric_driver(
             best_path += [best_path[0]]
         fix_first = is_cyclic or (start_node is not None) or (end_node is not None)
         fix_last = is_cyclic or (end_node is not None)
-        best_path, _ = local_search_symmetric(best_path, G_m, neighbor_lists, k_neighbors, fix_first, fix_last)
+        if (ils_kicks > 0) and (k_neighbors > 0):
+            # Iterated local search subsumes the full-sweep local search (which costs O(n^2) per sweep).
+            best_path, _ = iterated_local_search_symmetric(
+                best_path, G_m, neighbor_lists, ils_kicks, fix_first, fix_last, 50, np.empty(0, dtype=np.int64)
+            )
+        else:
+            best_path, _ = local_search_symmetric(best_path, G_m, neighbor_lists, k_neighbors, fix_first, fix_last)
 
     best_weight = path_length(best_path, G_m)
 
@@ -914,6 +1348,7 @@ def tsp_symmetric(
     is_top_level=True,
     is_parallel=False,
     parallel_level=0,
+    ils_kicks=None,
 ):
     dtype = opencl_context.dtype
     nodes = None
@@ -928,12 +1363,21 @@ def tsp_symmetric(
         nodes = list(range(n_nodes))
         G_m = G
 
+    if is_top_level:
+        # The symmetric local searches score moves in O(1) assuming G[a, b] == G[b, a]; on an asymmetric
+        # matrix a "strictly improving" move sequence can cycle forever. Rounding-level asymmetry is fine.
+        G_arr = np.asarray(G_m)
+        if (not np.array_equal(G_arr, G_arr.T)) and (
+            float(np.max(np.abs(G_arr - G_arr.T))) > 1e-9 * float(np.max(np.abs(G_arr))) + 1e-300
+        ):
+            raise ValueError("tsp_symmetric() requires a symmetric weight matrix; use tsp_asymmetric() instead.")
+
     if n_nodes < 7:
-        if n_nodes > 3:
-            if is_cyclic:
-                best_path, best_weight = tsp_bruteforce_cyclic(G_m, list(itertools.permutations(list(range(1, n_nodes)))))
-            else:
-                best_path, best_weight = tsp_bruteforce_acyclic(G_m, list(itertools.permutations(list(range(n_nodes)))))
+        pinned = (not is_cyclic) and ((start_node is not None) or (end_node is not None))
+        if (n_nodes > 3) or (pinned and n_nodes > 1):
+            s_i = -1 if (is_cyclic or start_node is None) else nodes.index(start_node)
+            e_i = -1 if (is_cyclic or end_node is None) else nodes.index(end_node)
+            best_path, best_weight = tsp_bruteforce_inplace(G_m, is_cyclic, s_i, e_i)
 
             return [nodes[x] for x in best_path], best_weight
 
@@ -1045,12 +1489,231 @@ def tsp_symmetric(
         c[0] if len(c) else None,
         np.array(neighbor_lists),
         is_parallel,
+        (default_ils_kicks(n_nodes) if ils_kicks is None else int(ils_kicks)) if is_top_level else 0,
     )
 
     if is_reversed:
         best_path = best_path[::-1]
 
     return best_path, best_weight
+
+
+# Decomposition solver: recursive MaxCut bipartition (D. Strano's design) as the scaling backbone.
+#
+# MaxCut on the distance weights puts far-apart cities on opposite sides, so each half is spatially compact
+# (measured: ~97-99% of each city's 10 nearest neighbours land on its own side). Each half is solved
+# independently (in parallel, down to leaves solved by tsp_symmetric), then the two closed tours are joined
+# by stitch_cycles and repaired by iterated local search whose kicks are all placed along the cut: two joined
+# tours cross the cut only at the stitch, where an optimal tour crosses it many times, so the cut is where
+# the joined tour is suboptimal.
+#
+# Authors: Claude (Anthropic) and D. Strano
+
+
+@njit(cache=True)
+def stitch_cycles(G, ca, cb, nl):
+    """
+    Join two closed tours (int64 arrays, start not repeated) into one closed tour by opening one edge of
+    each and connecting the four freed ends crosswise. This generalises stitch_symmetric (which opens one
+    edge of B and connects A's fixed path ends into it) by choosing which edge of A to open as well.
+    Candidate pairs come from neighbour lists (cities of one tour near cities of the other), so the search
+    is O((|A| + |B|) k). Returns the merged tour (start not repeated).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    N = G.shape[0]
+    side = np.full(N, -1, dtype=np.int64)
+    pos = np.full(N, -1, dtype=np.int64)
+    for i in range(len(ca)):
+        side[ca[i]] = 0
+        pos[ca[i]] = i
+    for i in range(len(cb)):
+        side[cb[i]] = 1
+        pos[cb[i]] = i
+    K = nl.shape[1]
+    best = np.inf
+    bu = -1
+    bv = -1
+    bx = -1
+    by = -1
+    bcross = False
+    bw = 0
+    for which in range(2):
+        X = ca if which == 0 else cb
+        Y = cb if which == 0 else ca
+        other = 1 - which
+        n_x = len(X)
+        n_y = len(Y)
+        for i in range(n_x):
+            u = X[i]
+            v = X[(i + 1) % n_x]  # X-edge (u, v)
+            for e in range(2):
+                src = u if e == 0 else v
+                for t in range(K):
+                    x = nl[src, t]
+                    if side[x] != other:
+                        continue
+                    j = pos[x]
+                    for f in range(2):
+                        # Y-edge (x0, y0), y0 following x0
+                        if f == 0:
+                            x0 = x
+                            y0 = Y[(j + 1) % n_y]
+                        else:
+                            x0 = Y[(j - 1 + n_y) % n_y]
+                            y0 = x
+                        if x0 == y0:
+                            continue
+                        base = G[u, v] + G[x0, y0]
+                        d0 = G[u, x0] + G[v, y0] - base  # parallel: (u, x0), (v, y0)
+                        d1 = G[u, y0] + G[v, x0] - base  # crossed: (u, y0), (v, x0)
+                        if d0 < best:
+                            best = d0
+                            bu, bv, bx, by = u, v, x0, y0
+                            bcross = False
+                            bw = which
+                        if d1 < best:
+                            best = d1
+                            bu, bv, bx, by = u, v, x0, y0
+                            bcross = True
+                            bw = which
+    X = ca if bw == 0 else cb
+    Y = cb if bw == 0 else ca
+    n_x = len(X)
+    n_y = len(Y)
+    out = np.empty(n_x + n_y, dtype=np.int64)
+    if bu < 0:
+        # no candidate pair (e.g. a 1-city tour with no neighbours listed): concatenate
+        out[:n_x] = X
+        out[n_x:] = Y
+        return out
+    # X opened at (u, v): v -> ... -> u
+    iv = pos[bv]
+    for k in range(n_x):
+        out[k] = X[(iv + k) % n_x]
+    if not bcross:
+        # u -> x0, backwards x0 -> ... -> y0, then y0 -> v closes
+        ix = pos[bx]
+        for k in range(n_y):
+            out[n_x + k] = Y[(ix - k + n_y) % n_y]
+    else:
+        # u -> y0, forwards y0 -> ... -> x0, then x0 -> v closes
+        iy = pos[by]
+        for k in range(n_y):
+            out[n_x + k] = Y[(iy + k) % n_y]
+    return out
+
+
+def _cut_cities(nl, a, b, n, depth):
+    """Cities with one of their `depth` nearest neighbours on the other side of the cut (a, b)."""
+    side_a = np.zeros(n, dtype=np.bool_)
+    side_a[a] = True
+    near = nl[:, :depth]
+    cross = side_a[near] != side_a[:, None]
+    return np.nonzero(cross.any(axis=1))[0].astype(np.int64)
+
+
+_mp_context = None
+
+
+def _process_context():
+    """
+    Worker processes start from a forkserver, never by fork() from this process: once numba's OpenMP
+    threading layer is running here (any parallel kernel, e.g. in BLS), fork() is unsafe and aborts.
+    """
+    global _mp_context
+    if _mp_context is None:
+        import multiprocessing
+
+        try:
+            _mp_context = multiprocessing.get_context("forkserver")
+            _mp_context.set_forkserver_preload(["pyqrackising.tsp"])
+        except ValueError:
+            _mp_context = multiprocessing.get_context("spawn")
+    return _mp_context
+
+
+def _decomposed_cycle(G_m, leaf_size, k_neighbors, ils_kicks_per_city, cut_kicks_per_city, cut_depth, seed,
+                      is_parallel, parallel_level):
+    """Closed tour (start not repeated, local indices) of the cities of G_m."""
+    n = G_m.shape[0]
+    if n <= leaf_size:
+        if n == 1:
+            return [0]
+        path, _ = tsp_symmetric(G_m, ils_kicks=ils_kicks_per_city * n, k_neighbors=k_neighbors)
+        return [int(x) for x in path[:-1]]
+
+    rng = np.random.default_rng(seed)
+    _, _, (a, b), _ = bls_refine(G_m, cycles=1, chains=1, seed=int(rng.integers(1 << 31)))
+    a = list(a)
+    b = list(b)
+    if (len(a) == 0) or (len(b) == 0):
+        mask = rng.random(n) < 0.5
+        a = list(np.nonzero(mask)[0])
+        b = list(np.nonzero(~mask)[0])
+    G_a, G_b = init_G_a_b(G_m, a, b)
+    args_a = (G_a, leaf_size, k_neighbors, ils_kicks_per_city, cut_kicks_per_city, cut_depth,
+              int(rng.integers(1 << 31)), is_parallel, parallel_level + 1)
+    args_b = (G_b, leaf_size, k_neighbors, ils_kicks_per_city, cut_kicks_per_city, cut_depth,
+              int(rng.integers(1 << 31)), is_parallel, parallel_level + 1)
+    if is_parallel and (parallel_level < max_parallel_level):
+        with ProcessPoolExecutor(max_workers=1, mp_context=_process_context()) as executor:
+            f = executor.submit(_decomposed_cycle, *args_a)
+            cb = _decomposed_cycle(*args_b)
+            ca = f.result()
+    else:
+        ca = _decomposed_cycle(*args_a)
+        cb = _decomposed_cycle(*args_b)
+
+    nl = np.array(nearest_neighbor_lists(G_m, k_neighbors), dtype=np.int64)
+    c = stitch_cycles(G_m, np.array([a[x] for x in ca], dtype=np.int64), np.array([b[x] for x in cb], dtype=np.int64), nl)
+    focus = _cut_cities(nl, np.array(a, dtype=np.int64), np.array(b, dtype=np.int64), n, cut_depth)
+    tour = [int(x) for x in c] + [int(c[0])]
+    tour, _ = iterated_local_search_symmetric(tour, G_m, nl, cut_kicks_per_city * len(focus), True, True, 50, focus)
+    return tour[:-1]
+
+
+def tsp_symmetric_decomposed(
+    G,
+    leaf_size=1024,
+    k_neighbors=20,
+    ils_kicks_per_city=100,
+    cut_kicks_per_city=100,
+    cut_depth=5,
+    seed=None,
+    is_parallel=True,
+):
+    """
+    Closed-tour symmetric TSP by recursive MaxCut bipartition (Breakout Local Search on the distance
+    weights) down to leaves of at most leaf_size cities, each solved by tsp_symmetric; the two halves at
+    each level are solved in parallel (is_parallel), joined by stitch_cycles, and repaired by iterated
+    local search with every kick placed along the cut (cut_kicks_per_city kicks per city that has one of
+    its cut_depth nearest neighbours across the cut).
+
+    G: networkx.Graph or dense symmetric numpy matrix. Returns (closed tour, length) like tsp_symmetric.
+    (Open paths and fixed start / end nodes: use tsp_symmetric.)
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    if isinstance(G, nx.Graph):
+        nodes = list(G.nodes())
+        G_m = nx.to_numpy_array(G, weight="weight", nonedge=0.0, dtype=np.float64)
+    else:
+        G_m = np.asarray(G, dtype=np.float64)
+        nodes = list(range(G_m.shape[0]))
+    n = G_m.shape[0]
+    if n <= leaf_size:
+        path, w = tsp_symmetric(G_m, ils_kicks=ils_kicks_per_city * n, k_neighbors=k_neighbors)
+        return [nodes[x] for x in path], w
+    if (not np.array_equal(G_m, G_m.T)) and (
+        float(np.max(np.abs(G_m - G_m.T))) > 1e-9 * float(np.max(np.abs(G_m))) + 1e-300
+    ):
+        raise ValueError("tsp_symmetric_decomposed() requires a symmetric weight matrix.")
+    leaf_size = max(8, int(leaf_size))
+    c = _decomposed_cycle(G_m, leaf_size, k_neighbors, ils_kicks_per_city, cut_kicks_per_city, cut_depth, seed,
+                          is_parallel, 0)
+    tour = c + [c[0]]
+    return [nodes[x] for x in tour], path_length(np.array(tour, dtype=np.int64), G_m)
 
 
 @njit(cache=True)
@@ -1062,7 +1725,7 @@ def tsp_asymmetric_brute_force_driver(G_m, n_nodes, nodes, is_cyclic):
             nodes.reverse()
 
         if is_cyclic:
-            return (nodes + [nodes[0]], 2 * weight)
+            return (nodes + [nodes[0]], G_m[0, 1] + G_m[1, 0])
 
         return (nodes, weight)
 
@@ -1250,11 +1913,11 @@ def tsp_asymmetric(
         G_m = G
 
     if n_nodes < 7:
-        if n_nodes > 2:
-            if is_cyclic:
-                best_path, best_weight = tsp_bruteforce_cyclic(G_m, list(itertools.permutations(list(range(1, n_nodes)))))
-            else:
-                best_path, best_weight = tsp_bruteforce_acyclic(G_m, list(itertools.permutations(list(range(n_nodes)))))
+        pinned = (not is_cyclic) and ((start_node is not None) or (end_node is not None))
+        if (n_nodes > 2) or (pinned and n_nodes > 1):
+            s_i = -1 if (is_cyclic or start_node is None) else nodes.index(start_node)
+            e_i = -1 if (is_cyclic or end_node is None) else nodes.index(end_node)
+            best_path, best_weight = tsp_bruteforce_inplace(G_m, is_cyclic, s_i, e_i)
 
             return [nodes[x] for x in best_path], best_weight
 
@@ -1670,10 +2333,10 @@ def tsp_sparse_brute_force_driver(G_data, G_rows, G_cols, n_nodes, nodes):
         w_021 = get_G_m(G_data, G_rows, G_cols, 0, 1) + get_G_m(G_data, G_rows, G_cols, 0, 2)
         w_120 = get_G_m(G_data, G_rows, G_cols, 0, 2) + get_G_m(G_data, G_rows, G_cols, 1, 2)
 
-        if w_012 >= w_021 and w_012 >= w_120:
+        if w_012 <= w_021 and w_012 <= w_120:  # shortest of the three paths
             return (nodes, w_012)
 
-        if w_021 >= w_012 and w_021 >= w_120:
+        if w_021 <= w_012 and w_021 <= w_120:
             return ([nodes[1], nodes[0], nodes[2]], w_021)
 
         return ([nodes[0], nodes[2], nodes[1]], w_120)
@@ -2119,10 +2782,10 @@ def tsp_streaming_brute_force_driver(G_func, n_nodes, nodes):
         w_021 = G_func(0, 1) + G_func(0, 2)
         w_120 = G_func(0, 2) + G_func(1, 2)
 
-        if w_012 >= w_021 and w_012 >= w_120:
+        if w_012 <= w_021 and w_012 <= w_120:  # shortest of the three paths
             return (nodes, w_012)
 
-        if w_021 >= w_012 and w_021 >= w_120:
+        if w_021 <= w_012 and w_021 <= w_120:
             return ([nodes[1], nodes[0], nodes[2]], w_021)
 
         return ([nodes[0], nodes[2], nodes[1]], w_120)
