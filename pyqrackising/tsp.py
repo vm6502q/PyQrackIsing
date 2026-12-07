@@ -13,6 +13,20 @@ n_threads = os.cpu_count()
 max_parallel_level = np.log2(n_threads)
 
 
+@njit(cache=True)
+def tour_positions(path):
+    """pos[node] = index of node in path (first occurrence: a closed tour repeats its start at the end)."""
+    n = len(path)
+    max_node = 0
+    for i in range(n):
+        if path[i] > max_node:
+            max_node = path[i]
+    pos = np.full(max_node + 1, -1, dtype=np.int64)
+    for i in range(n - 1, -1, -1):
+        pos[path[i]] = i
+    return pos
+
+
 # two_opt() and targeted_three_opt() written by Elara (OpenAI ChatGPT instance)
 @njit(cache=True)
 def path_length(path, G_m):
@@ -178,11 +192,15 @@ def targeted_three_opt(path, W, neighbor_lists, k_neighbors=20):
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
-            for j in neighbor_lists[path[i]]:
+            for j_node in neighbor_lists[path[i]]:
+                j = pos[j_node]
                 if j <= i or j >= n - 3:
                     continue
-                for k in neighbor_lists[path[j]]:
+                for k_node in neighbor_lists[path[j]]:
+                    k = pos[k_node]
                     if k <= j or k >= n - 1:
                         continue
 
@@ -251,13 +269,15 @@ def targeted_three_opt_parallel(path, W, neighbor_lists, k_neighbors=20):
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
             for _j in range(k_neighbors):
-                j = neighbor_lists[path[i], _j]
+                j = pos[neighbor_lists[path[i], _j]]
                 if j <= i or j >= n - 3:
                     continue
                 for _k in range(k_neighbors):
-                    k = neighbor_lists[path[j], _k]
+                    k = pos[neighbor_lists[path[j], _k]]
                     if k <= j or k >= n - 1:
                         continue
 
@@ -298,6 +318,198 @@ def targeted_three_opt_parallel(path, W, neighbor_lists, k_neighbors=20):
         path = best_path[:]
 
     return best_path, best_dist
+
+
+# --- Symmetric local search with O(1) move evaluation -------------------------------------------
+#
+# For a symmetric TSP every 2-opt, 3-opt and Or-opt move changes only the 2-3 edges at its cut points
+# (a reversed segment keeps its interior edge weights), so each candidate is scored in O(1) instead of
+# copying the tour and recomputing its length in O(n). Tours are int64 arrays. fix_first / fix_last keep
+# the first / last position in place (a closed tour stores its start at both ends and fixes both;
+# a start or end node is fixed the same way). Accepted moves must improve by more than eps.
+#
+# Authors: Claude (Anthropic) and D. Strano
+
+
+@njit(cache=True)
+def _sym_two_opt(p, G, fix_first, fix_last, eps):
+    n = len(p)
+    i_min = 1 if fix_first else 0
+    j_max = (n - 1) if fix_last else n
+    improved_any = False
+    improved = True
+    while improved:
+        improved = False
+        for i in range(i_min, j_max - 1):
+            for j in range(i + 2, j_max + 1):
+                # reverse p[i:j]: edges (p[i-1], p[i]) and (p[j-1], p[j]) become (p[i-1], p[j-1]), (p[i], p[j])
+                b = p[i]
+                c = p[j - 1]
+                delta = 0.0
+                if i > 0:
+                    a = p[i - 1]
+                    delta += G[a, c] - G[a, b]
+                if j < n:
+                    d = p[j]
+                    delta += G[b, d] - G[c, d]
+                if delta < -eps:
+                    lo = i
+                    hi = j - 1
+                    while lo < hi:
+                        t = p[lo]
+                        p[lo] = p[hi]
+                        p[hi] = t
+                        lo += 1
+                        hi -= 1
+                    improved = True
+                    improved_any = True
+    return improved_any
+
+
+@njit(cache=True)
+def _sym_or_opt(p, G, eps):
+    # Move a run of 1-3 interior cities between two other adjacent cities, optionally reversed.
+    n = len(p)
+    improved_any = False
+    improved = True
+    while improved:
+        improved = False
+        for L in range(1, 4):
+            i = 1
+            while i + L <= n - 1:
+                a = p[i - 1]
+                st = p[i]
+                en = p[i + L - 1]
+                f = p[i + L]
+                gain = G[a, st] + G[en, f] - G[a, f]
+                best = -eps
+                best_k = -1
+                best_rev = False
+                for k in range(1, n):
+                    if (k >= i) and (k <= i + L):
+                        continue
+                    u = p[k - 1]
+                    v = p[k]
+                    d0 = G[u, st] + G[en, v] - G[u, v] - gain
+                    if d0 < best:
+                        best = d0
+                        best_k = k
+                        best_rev = False
+                    d1 = G[u, en] + G[st, v] - G[u, v] - gain
+                    if d1 < best:
+                        best = d1
+                        best_k = k
+                        best_rev = True
+                if best_k < 0:
+                    i += 1
+                    continue
+                seg = p[i : i + L].copy()
+                if best_rev:
+                    seg = seg[::-1].copy()
+                rest = np.concatenate((p[:i], p[i + L :]))
+                at = best_k if best_k < i else best_k - L
+                p[:] = np.concatenate((rest[:at], seg, rest[at:]))
+                improved = True
+                improved_any = True
+    return improved_any
+
+
+@njit(cache=True)
+def _sym_three_opt(p, G, neighbor_lists, k_neighbors, eps):
+    # Cut edges (A, B) = (p[i], p[i+1]), (C, D) = (p[j], p[j+1]), (E, F) = (p[k], p[k+1]), i < j < k,
+    # with C among A's nearest neighbours and E among B's; try the 7 reconnections of the segments
+    # S1 = p[i+1 .. j], S2 = p[j+1 .. k] (the same 7 cases as targeted_three_opt).
+    n = len(p)
+    improved_any = False
+    improved = True
+    while improved:
+        improved = False
+        pos = tour_positions(p)
+        for i in range(n - 3):
+            A = p[i]
+            B = p[i + 1]
+            for t in range(k_neighbors):
+                j = pos[neighbor_lists[A, t]]
+                if (j <= i + 1) or (j >= n - 2):
+                    continue
+                C = p[j]
+                D = p[j + 1]
+                for u in range(k_neighbors):
+                    k = pos[neighbor_lists[B, u]]
+                    if (k <= j) or (k >= n - 1):
+                        continue
+                    E = p[k]
+                    F = p[k + 1]
+                    base = G[A, B] + G[C, D] + G[E, F]
+                    cand = np.empty(7)
+                    cand[0] = G[A, C] + G[B, D] + G[E, F]  # S1 reversed
+                    cand[1] = G[A, B] + G[C, E] + G[D, F]  # S2 reversed
+                    cand[2] = G[A, C] + G[B, E] + G[D, F]  # both reversed
+                    cand[3] = G[A, D] + G[E, B] + G[C, F]  # S2 S1
+                    cand[4] = G[A, E] + G[D, C] + G[B, F]  # S2' S1'
+                    cand[5] = G[A, D] + G[E, C] + G[B, F]  # S2 S1'
+                    cand[6] = G[A, E] + G[D, B] + G[C, F]  # S2' S1
+                    best_c = -1
+                    best_d = -eps
+                    for c in range(7):
+                        if cand[c] - base < best_d:
+                            best_d = cand[c] - base
+                            best_c = c
+                    if best_c < 0:
+                        continue
+                    S1 = p[i + 1 : j + 1].copy()
+                    S2 = p[j + 1 : k + 1].copy()
+                    if best_c == 0:
+                        mid = np.concatenate((S1[::-1], S2))
+                    elif best_c == 1:
+                        mid = np.concatenate((S1, S2[::-1]))
+                    elif best_c == 2:
+                        mid = np.concatenate((S1[::-1], S2[::-1]))
+                    elif best_c == 3:
+                        mid = np.concatenate((S2, S1))
+                    elif best_c == 4:
+                        mid = np.concatenate((S2[::-1], S1[::-1]))
+                    elif best_c == 5:
+                        mid = np.concatenate((S2, S1[::-1]))
+                    else:
+                        mid = np.concatenate((S2[::-1], S1))
+                    p[i + 1 : k + 1] = mid
+                    improved = True
+                    improved_any = True
+                    break
+                if improved:
+                    break
+            if improved:
+                break
+    return improved_any
+
+
+@njit(cache=True)
+def local_search_symmetric(path, G, neighbor_lists, k_neighbors, fix_first, fix_last):
+    """
+    2-opt, Or-opt and (k_neighbors > 0) neighbour-list 3-opt, each move scored in O(1), repeated until
+    none improves. path: list or array of node indices. Returns (path as list, length).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    p = np.empty(len(path), dtype=np.int64)
+    for i in range(len(path)):
+        p[i] = path[i]
+    n = len(p)
+    if n < 4:
+        return [x for x in p], path_length(p, G)
+    scale = 0.0
+    for i in range(n - 1):
+        scale += abs(G[p[i], p[i + 1]])
+    eps = 1e-12 * (scale / (n - 1) + 1.0)
+    while True:
+        _sym_two_opt(p, G, fix_first, fix_last, eps)
+        moved = _sym_or_opt(p, G, eps)
+        if k_neighbors > 0:
+            moved = _sym_three_opt(p, G, neighbor_lists, k_neighbors, eps) or moved
+        if not moved:
+            break
+    return [x for x in p], path_length(p, G)
 
 
 @njit(cache=True)
@@ -555,6 +767,18 @@ def tsp_symmetric_brute_force_driver(G_m, n_nodes, nodes, is_cyclic):
     return (nodes, 0)
 
 
+def nearest_neighbor_lists(G_m, k_neighbors):
+    """k nearest neighbours of every node by row weight, nearest first (ties: lower index first)."""
+    G = np.asarray(G_m)
+    k = min(k_neighbors, G.shape[1])
+    idx = np.argpartition(G, k - 1, axis=1)[:, :k] if k < G.shape[1] else np.tile(np.arange(G.shape[1]), (G.shape[0], 1))
+    order = np.argsort(np.take_along_axis(G, idx, axis=1), axis=1, kind="stable")
+    out = np.take_along_axis(idx, order, axis=1)
+    if k < k_neighbors:
+        out = np.concatenate((out, np.repeat(out[:, -1:], k_neighbors - k, axis=1)), axis=1)
+    return out.tolist()
+
+
 @njit(cache=True)
 def tsp_symmetric_driver(
     G_m,
@@ -589,36 +813,24 @@ def tsp_symmetric_driver(
     if not c is None:
         best_path.append(c)
 
-    best_path = restitch(G_m, best_path, True)
+    if start_node is None:
+        best_path = restitch(G_m, best_path, True)
+    else:
+        # Re-stitch only the interior: the start node (and end node, if any) must stay in place.
+        n_tail = 0 if c is None else 1
+        middle = best_path[1 : len(best_path) - n_tail]
+        if len(middle) > 0:
+            middle = restitch(G_m, middle, True)
+        best_path = best_path[:1] + middle + best_path[len(best_path) - n_tail :]
 
     if is_top_level:
+        # Closed tour: start stored at both ends, both fixed. End node given: both ends fixed. Start node
+        # only: first position fixed. Open path with free ends: neither fixed.
         if is_cyclic:
             best_path += [best_path[0]]
-            if is_parallel:
-                best_path, _ = two_opt_parallel(best_path, G_m)
-            else:
-                best_path, _ = two_opt(best_path, G_m)
-        elif not end_node is None:
-            if is_parallel:
-                best_path, _ = two_opt_parallel(best_path, G_m)
-            else:
-                best_path, _ = two_opt(best_path, G_m)
-        elif not start_node is None:
-            if is_parallel:
-                best_path, _ = anchored_two_opt_parallel(best_path, G_m)
-            else:
-                best_path, _ = anchored_two_opt(best_path, G_m)
-        else:
-            if is_parallel:
-                best_path, _ = one_way_two_opt_parallel(best_path, G_m)
-            else:
-                best_path, _ = one_way_two_opt(best_path, G_m)
-
-        if k_neighbors > 0:
-            if is_parallel:
-                best_path, _ = targeted_three_opt_parallel(best_path, G_m, neighbor_lists, k_neighbors)
-            else:
-                best_path, _ = targeted_three_opt(best_path, G_m, neighbor_lists, k_neighbors)
+        fix_first = is_cyclic or (start_node is not None) or (end_node is not None)
+        fix_last = is_cyclic or (end_node is not None)
+        best_path, _ = local_search_symmetric(best_path, G_m, neighbor_lists, k_neighbors, fix_first, fix_last)
 
     best_weight = path_length(best_path, G_m)
 
@@ -644,7 +856,10 @@ def tsp_symmetric_header(
         start_node = None
         end_node = None
 
+    is_reversed = False
     if (start_node is None) and not (end_node is None):
+        # Solve from the end node, then reverse (same length for a symmetric matrix).
+        is_reversed = True
         start_node = end_node
         end_node = None
 
@@ -680,7 +895,7 @@ def tsp_symmetric_header(
 
     G_a, G_b = init_G_a_b(G_m, a, b)
 
-    return a, b, c, G_a, G_b, is_cyclic
+    return a, b, c, G_a, G_b, is_cyclic, start_node, end_node, is_reversed
 
 
 def tsp_symmetric(
@@ -724,7 +939,9 @@ def tsp_symmetric(
 
         return tsp_symmetric_brute_force_driver(G_m, n_nodes, nodes, is_cyclic)
 
-    a, b, c, G_a, G_b, is_cylic = tsp_symmetric_header(
+    # (The header's is_cyclic, start_node and end_node are the effective ones: a start or end node makes the
+    # path open, and an end node alone is solved as a start node and reversed.)
+    a, b, c, G_a, G_b, is_cyclic, start_node, end_node, is_reversed = tsp_symmetric_header(
         G_m,
         nodes,
         quality,
@@ -810,20 +1027,10 @@ def tsp_symmetric(
 
     neighbor_lists = [[0]]
     if k_neighbors > 0:
-        # Precompute nearest neighbors for each node
-        neighbor_lists = [([(float("inf"), 0)] * k_neighbors) for i in range(n_nodes)]
+        # Precompute nearest neighbors for each node (vectorized: O(n^2), not n^2 Python iterations)
+        neighbor_lists = nearest_neighbor_lists(G_m, k_neighbors)
 
-        for i in range(n_nodes):
-            for j in range(n_nodes):
-                val = G_m[i, j]
-                if val < neighbor_lists[i][-1][0]:
-                    neighbor_lists[i][-1] = (val, j)
-                    neighbor_lists[i].sort(key=lambda x: x[0])
-
-        for i in range(len(neighbor_lists)):
-            neighbor_lists[i] = [x[1] for x in neighbor_lists[i]]
-
-    return tsp_symmetric_driver(
+    best_path, best_weight = tsp_symmetric_driver(
         G_m,
         is_cyclic,
         is_top_level,
@@ -839,6 +1046,11 @@ def tsp_symmetric(
         np.array(neighbor_lists),
         is_parallel,
     )
+
+    if is_reversed:
+        best_path = best_path[::-1]
+
+    return best_path, best_weight
 
 
 @njit(cache=True)
@@ -886,7 +1098,15 @@ def tsp_asymmetric_driver(
     if not c is None:
         best_path.append(c)
 
-    best_path = restitch(G_m, best_path, False)
+    if start_node is None:
+        best_path = restitch(G_m, best_path, False)
+    else:
+        # Re-stitch only the interior: the start node (and end node, if any) must stay in place.
+        n_tail = 0 if c is None else 1
+        middle = best_path[1 : len(best_path) - n_tail]
+        if len(middle) > 0:
+            middle = restitch(G_m, middle, False)
+        best_path = best_path[:1] + middle + best_path[len(best_path) - n_tail :]
 
     if is_top_level:
         if is_cyclic:
@@ -897,17 +1117,11 @@ def tsp_asymmetric_driver(
             if weight < best_weight:
                 final_path, best_weight = path, weight
         elif not end_node is None:
+            # Start and end fixed: the reversed path would swap them, so it is not a candidate.
             final_path, best_weight = two_opt_parallel(best_path.copy(), G_m) if is_parallel else two_opt(best_path.copy(), G_m)
-            best_path.reverse()
-            path, weight = two_opt_parallel(best_path, G_m) if is_parallel else two_opt(best_path, G_m)
-            if weight < best_weight:
-                final_path, best_weight = path, weight
         elif not start_node is None:
+            # Start fixed: the reversed path would put it last, so it is not a candidate.
             final_path, best_weight = anchored_two_opt_parallel(best_path.copy(), G_m) if is_parallel else anchored_two_opt(best_path.copy(), G_m)
-            best_path.reverse()
-            path, weight = two_opt_parallel(best_path, G_m) if is_parallel else two_opt(best_path, G_m)
-            if weight < best_weight:
-                final_path, best_weight = path, weight
         else:
             final_path, best_weight = one_way_two_opt_parallel(best_path.copy(), G_m) if is_parallel else one_way_two_opt(best_path.copy(), G_m)
             best_path.reverse()
@@ -922,14 +1136,16 @@ def tsp_asymmetric_driver(
                 if is_parallel
                 else targeted_three_opt(best_path.copy(), G_m, neighbor_lists, k_neighbors)
             )
-            best_path.reverse()
-            path, weight = (
-                targeted_three_opt_parallel(best_path, G_m, neighbor_lists, k_neighbors)
-                if is_parallel
-                else targeted_three_opt(best_path, G_m, neighbor_lists, k_neighbors)
-            )
-            if weight < best_weight:
-                final_path, best_weight = path, weight
+            if start_node is None:
+                # (Reversal is only a valid candidate when no start node is fixed.)
+                best_path.reverse()
+                path, weight = (
+                    targeted_three_opt_parallel(best_path, G_m, neighbor_lists, k_neighbors)
+                    if is_parallel
+                    else targeted_three_opt(best_path, G_m, neighbor_lists, k_neighbors)
+                )
+                if weight < best_weight:
+                    final_path, best_weight = path, weight
     else:
         final_path = best_path
 
@@ -999,7 +1215,8 @@ def tsp_asymmetric_header(
 
     G_a, G_b = init_G_a_b(G_m, a, b)
 
-    return a, b, c, G_a, G_b, is_cyclic, is_reversed
+    # G_m is transposed when an end node alone is solved as a start node (the driver reverses the result).
+    return a, b, c, G_a, G_b, is_cyclic, is_reversed, G_m, start_node, end_node
 
 
 def tsp_asymmetric(
@@ -1043,7 +1260,7 @@ def tsp_asymmetric(
 
         return tsp_asymmetric_brute_force_driver(G_m, n_nodes, nodes, is_cyclic)
 
-    a, b, c, G_a, G_b, is_cyclic, is_reversed = tsp_asymmetric_header(
+    a, b, c, G_a, G_b, is_cyclic, is_reversed, G_m, start_node, end_node = tsp_asymmetric_header(
         G_m,
         nodes,
         quality,
@@ -1129,18 +1346,8 @@ def tsp_asymmetric(
 
     neighbor_lists = [[0]]
     if k_neighbors > 0:
-        # Precompute nearest neighbors for each node
-        neighbor_lists = [([(float("inf"), 0)] * k_neighbors) for i in range(n_nodes)]
-
-        for i in range(n_nodes):
-            for j in range(n_nodes):
-                val = G_m[i, j]
-                if val < neighbor_lists[i][-1][0]:
-                    neighbor_lists[i][-1] = (val, j)
-                    neighbor_lists[i].sort(key=lambda x: x[0])
-
-        for i in range(len(neighbor_lists)):
-            neighbor_lists[i] = [x[1] for x in neighbor_lists[i]]
+        # Precompute nearest neighbors for each node (vectorized: O(n^2), not n^2 Python iterations)
+        neighbor_lists = nearest_neighbor_lists(G_m, k_neighbors)
 
     return tsp_asymmetric_driver(
         G_m,
@@ -1249,13 +1456,15 @@ def targeted_three_opt_sparse(path, G_data, G_rows, G_cols, neighbor_lists, k_ne
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
             for _j in range(k_neighbors):
-                j = neighbor_lists[path[i], _j]
+                j = pos[neighbor_lists[path[i], _j]]
                 if j <= i or j >= n - 3:
                     continue
                 for _k in range(k_neighbors):
-                    k = neighbor_lists[path[j], _k]
+                    k = pos[neighbor_lists[path[j], _k]]
                     if k <= j or k >= n - 1:
                         continue
 
@@ -1324,13 +1533,15 @@ def targeted_three_opt_sparse_parallel(path, G_data, G_rows, G_cols, neighbor_li
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
             for _j in range(k_neighbors):
-                j = neighbor_lists[path[i], _j]
+                j = pos[neighbor_lists[path[i], _j]]
                 if j <= i or j >= n - 3:
                     continue
                 for _k in range(k_neighbors):
-                    k = neighbor_lists[path[j], _k]
+                    k = pos[neighbor_lists[path[j], _k]]
                     if k <= j or k >= n - 1:
                         continue
 
@@ -1702,13 +1913,15 @@ def targeted_three_opt_streaming(path, G_func, neighbor_lists, k_neighbors=20):
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
             for _j in range(k_neighbors):
-                j = neighbor_lists[path[i], _j]
+                j = pos[neighbor_lists[path[i], _j]]
                 if j <= i or j >= n - 3:
                     continue
                 for _k in range(k_neighbors):
-                    k = neighbor_lists[path[j], _k]
+                    k = pos[neighbor_lists[path[j], _k]]
                     if k <= j or k >= n - 1:
                         continue
 
@@ -1777,13 +1990,15 @@ def targeted_three_opt_streaming_parallel(path, G_func, neighbor_lists, k_neighb
 
     while improved:
         improved = False
+        # neighbor_lists holds node ids; the moves below index tour positions
+        pos = tour_positions(path)
         for i in range(n - 5):
             for _j in range(k_neighbors):
-                j = neighbor_lists[path[i], _j]
+                j = pos[neighbor_lists[path[i], _j]]
                 if j <= i or j >= n - 3:
                     continue
                 for _k in range(k_neighbors):
-                    k = neighbor_lists[path[j], _k]
+                    k = pos[neighbor_lists[path[j], _k]]
                     if k <= j or k >= n - 1:
                         continue
 
