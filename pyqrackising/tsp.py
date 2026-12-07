@@ -1,10 +1,11 @@
 from .maxcut_tfim_util import binary_search, opencl_context, to_scipy_sparse_upper_triangular
 from .spin_glass_solver import spin_glass_solver
-from .breakout_local_search import bls_refine
+from .breakout_local_search import bls_refine, bls_refine_streaming
 from concurrent.futures import ProcessPoolExecutor
 import itertools
 import networkx as nx
-from numba import njit, prange
+from numba import njit, prange, types
+from numba.extending import overload
 import numpy as np
 import os
 from scipy.sparse import lil_matrix
@@ -513,6 +514,45 @@ def local_search_symmetric(path, G, neighbor_lists, k_neighbors, fix_first, fix_
     return [x for x in p], path_length(p, G)
 
 
+# Distance access shared by the dense, sparse and streaming solvers: numba resolves _w(G, a, b) at compile
+# time to G[a, b] (dense array), a CSR lookup (G = (data, indptr, indices) of the upper triangle, absent
+# entries weighing 0, as in the sparse solvers), or G(a, b) (a numba-jitted weight function).
+#
+# Authors: Claude (Anthropic) and D. Strano
+
+
+def _w(G, a, b):
+    pass
+
+
+@overload(_w)
+def _w_overload(G, a, b):
+    if isinstance(G, types.Array):
+        return lambda G, a, b: G[a, b]
+    if isinstance(G, types.BaseTuple):
+        def _csr(G, a, b):
+            if a == b:
+                return 0.0
+            lo = a if a < b else b
+            hi = b if a < b else a
+            start = G[1][lo]
+            end = G[1][lo + 1]
+            i = np.searchsorted(G[2][start:end], hi) + start
+            if (i < end) and (G[2][i] == hi):
+                return float(G[0][i])
+            return 0.0
+        return _csr
+    return lambda G, a, b: G(a, b)
+
+
+@njit(cache=True)
+def _path_len(p, G):
+    t = 0.0
+    for i in range(len(p) - 1):
+        t += _w(G, p[i], p[i + 1])
+    return t
+
+
 # Iterated local search (Lourenco, Martin & Stuetzle; double-bridge kick of Martin, Otto & Felten), with
 # neighbour-list 2-opt and Or-opt driven by a don't-look queue (Bentley; Johnson & McGeoch), so that after
 # a kick only the cities whose edges changed are re-examined.
@@ -529,9 +569,9 @@ def _ils_rev_delta(p, G, l, r):
     n = len(p)
     d = 0.0
     if l > 0:
-        d += G[p[l - 1], p[r]] - G[p[l - 1], p[l]]
+        d += _w(G, p[l - 1], p[r]) - _w(G, p[l - 1], p[l])
     if r < n - 1:
-        d += G[p[l], p[r + 1]] - G[p[r], p[r + 1]]
+        d += _w(G, p[l], p[r + 1]) - _w(G, p[r], p[r + 1])
     return d
 
 
@@ -576,12 +616,12 @@ def _ils_local_search(p, pos, G, nl, K, lo_min, hi_max, is_dup, queue, in_q, q_h
                 else:
                     has_b = i > 0
                     b = p[i - 1] if has_b else -1
-                g_ab = G[a, b] if has_b else np.inf
+                g_ab = _w(G, a, b) if has_b else np.inf
                 for t in range(K):
                     c = nl[a, t]
                     if c == a:
                         continue
-                    if G[a, c] >= g_ab:
+                    if _w(G, a, c) >= g_ab:
                         break
                     n_jc = 1
                     jc0 = pos[c]
@@ -670,7 +710,7 @@ def _ils_local_search(p, pos, G, nl, K, lo_min, hi_max, is_dup, queue, in_q, q_h
                 en = p[e]
                 prv = p[s - 1]
                 nxt = p[e + 1]
-                gain = G[prv, st] + G[en, nxt] - G[prv, nxt]
+                gain = _w(G, prv, st) + _w(G, en, nxt) - _w(G, prv, nxt)
                 if gain <= eps:
                     continue
                 for end_sel in range(2):
@@ -704,8 +744,8 @@ def _ils_local_search(p, pos, G, nl, K, lo_min, hi_max, is_dup, queue, in_q, q_h
                                     continue
                                 u = p[k - 1]
                                 v = p[k]
-                                d_fwd = G[u, st] + G[en, v] - G[u, v] - gain
-                                d_rev = G[u, en] + G[st, v] - G[u, v] - gain
+                                d_fwd = _w(G, u, st) + _w(G, en, v) - _w(G, u, v) - gain
+                                d_rev = _w(G, u, en) + _w(G, st, v) - _w(G, u, v) - gain
                                 if d_fwd < best_d:
                                     best_d = d_fwd
                                     best_s = s
@@ -775,21 +815,21 @@ def iterated_local_search_symmetric(path, G, neighbor_lists, n_kicks, fix_first,
     best = np.empty(n, dtype=np.int64)
     for i in range(n):
         best[i] = path[i]
-    if n < 8:
-        # Too short for a double-bridge kick: plain local search.
-        return local_search_symmetric(best, G, neighbor_lists, neighbor_lists.shape[1], fix_first, fix_last)
+    if n < 4:
+        return [x for x in best], _path_len(best, G)
 
     is_dup = best[0] == best[n - 1]
     lo_min = 1 if fix_first else 0
     hi_max = (n - 2) if fix_last else (n - 1)
     K = neighbor_lists.shape[1]
 
-    # Index space of G (the path may be a sub-path of a larger instance; neighbours off the path are skipped).
-    n_city = G.shape[0]
+    # City index space: one neighbour-list row per city (the path may be a sub-path of a larger instance;
+    # neighbours off the path are skipped).
+    n_city = neighbor_lists.shape[0]
 
     scale = 0.0
     for i in range(n - 1):
-        scale += abs(G[best[i], best[i + 1]])
+        scale += abs(_w(G, best[i], best[i + 1]))
     eps = 1e-12 * (scale / (n - 1) + 1.0)
 
     queue = np.empty(n_city + 1, dtype=np.int64)
@@ -829,8 +869,8 @@ def iterated_local_search_symmetric(path, G, neighbor_lists, n_kicks, fix_first,
         # Positions i..k-1 move: they must lie in the movable range.
         if (i < lo_min) or (k - 1 > hi_max):
             continue
-        d = G[p[i - 1], p[j]] + G[p[k - 1], p[i]] + G[p[j - 1], p[k]]
-        d -= G[p[i - 1], p[i]] + G[p[j - 1], p[j]] + G[p[k - 1], p[k]]
+        d = _w(G, p[i - 1], p[j]) + _w(G, p[k - 1], p[i]) + _w(G, p[j - 1], p[k])
+        d -= _w(G, p[i - 1], p[i]) + _w(G, p[j - 1], p[j]) + _w(G, p[k - 1], p[k])
         q_tail = 0
         for x in (p[i - 1], p[i], p[j - 1], p[j], p[k - 1], p[k]):
             q_tail = _ils_push(x, queue, in_q, q_tail)
@@ -858,7 +898,7 @@ def iterated_local_search_symmetric(path, G, neighbor_lists, n_kicks, fix_first,
                 p[x] = best[x]
                 pos[p[x]] = x
 
-    return [x for x in best], path_length(best, G)
+    return [x for x in best], _path_len(best, G)
 
 
 @njit(cache=True)
@@ -1521,7 +1561,7 @@ def stitch_cycles(G, ca, cb, nl):
 
     Authors: Claude (Anthropic) and D. Strano
     """
-    N = G.shape[0]
+    N = nl.shape[0]
     side = np.full(N, -1, dtype=np.int64)
     pos = np.full(N, -1, dtype=np.int64)
     for i in range(len(ca)):
@@ -1564,9 +1604,9 @@ def stitch_cycles(G, ca, cb, nl):
                             y0 = x
                         if x0 == y0:
                             continue
-                        base = G[u, v] + G[x0, y0]
-                        d0 = G[u, x0] + G[v, y0] - base  # parallel: (u, x0), (v, y0)
-                        d1 = G[u, y0] + G[v, x0] - base  # crossed: (u, y0), (v, x0)
+                        base = _w(G, u, v) + _w(G, x0, y0)
+                        d0 = _w(G, u, x0) + _w(G, v, y0) - base  # parallel: (u, x0), (v, y0)
+                        d1 = _w(G, u, y0) + _w(G, v, x0) - base  # crossed: (u, y0), (v, x0)
                         if d0 < best:
                             best = d0
                             bu, bv, bx, by = u, v, x0, y0
@@ -1714,6 +1754,220 @@ def tsp_symmetric_decomposed(
                           is_parallel, 0)
     tour = c + [c[0]]
     return [nodes[x] for x in tour], path_length(np.array(tour, dtype=np.int64), G_m)
+
+
+# Sparse and streaming versions of the decomposition solver. They work on global city ids throughout:
+# neighbour lists are computed once (O(n^2) weight evaluations, the same order as Breakout Local Search on
+# a complete graph, in O(n k) memory), leaves are materialised as small dense matrices and solved by
+# tsp_symmetric, and stitch_cycles / the cut-focused iterated local search read weights through _w.
+# Sparse semantics are those of tsp_symmetric_sparse: an absent entry weighs 0.
+#
+# Authors: Claude (Anthropic) and D. Strano
+
+
+@njit(parallel=True, cache=True)
+def _nearest_neighbor_lists_generic(G, cities, N, k):
+    """k nearest cities (by weight) of every city in `cities`; rows of other ids are unused."""
+    m = len(cities)
+    kk = min(k, m - 1)
+    out = np.zeros((N, k), dtype=np.int64)
+    for r in prange(m):
+        a = cities[r]
+        bw = np.full(kk, np.inf)
+        bi = np.zeros(kk, dtype=np.int64)
+        for s in range(m):
+            b = cities[s]
+            if b == a:
+                continue
+            w = _w(G, a, b)
+            if w < bw[kk - 1]:
+                t = kk - 1
+                while (t > 0) and (bw[t - 1] > w):
+                    bw[t] = bw[t - 1]
+                    bi[t] = bi[t - 1]
+                    t -= 1
+                bw[t] = w
+                bi[t] = b
+        for t in range(k):
+            out[a, t] = bi[t] if t < kk else bi[kk - 1]
+    return out
+
+
+@njit(cache=True)
+def _dense_block(G, idx):
+    m = len(idx)
+    out = np.zeros((m, m))
+    for i in range(m):
+        for j in range(i + 1, m):
+            w = _w(G, idx[i], idx[j])
+            out[i, j] = w
+            out[j, i] = w
+    return out
+
+
+def _cut_cities_generic(nl, a, b, depth):
+    side = np.zeros(nl.shape[0], dtype=np.int8)
+    side[a] = 1
+    side[b] = 2
+    cities = np.concatenate((a, b))
+    near = side[nl[cities, :depth]]
+    own = side[cities][:, None]
+    return cities[((near != own) & (near != 0)).any(axis=1)].astype(np.int64)
+
+
+def _decomposed_generic(G, S, idx, nl, leaf_size, ils_kicks_per_city, cut_kicks_per_city, cut_depth, seed,
+                        is_parallel, parallel_level):
+    """
+    Closed tour (start not repeated, global city ids) through the cities idx (int64 array).
+    G: weight access for _w (CSR tuple or jitted function); S: symmetric scipy CSR (sparse) or None
+    (streaming), used for the Breakout Local Search bipartition.
+    """
+    n = len(idx)
+    if n <= leaf_size:
+        if n == 1:
+            return [int(idx[0])]
+        path, _ = tsp_symmetric(_dense_block(G, idx), ils_kicks=ils_kicks_per_city * n)
+        return [int(idx[x]) for x in path[:-1]]
+
+    rng = np.random.default_rng(seed)
+    bseed = int(rng.integers(1 << 31))
+    if S is not None:
+        _, _, (a, b), _ = bls_refine(S[idx][:, idx], cycles=1, chains=1, seed=bseed)
+        a = idx[np.array(a, dtype=np.int64)] if len(a) else np.empty(0, dtype=np.int64)
+        b = idx[np.array(b, dtype=np.int64)] if len(b) else np.empty(0, dtype=np.int64)
+    else:
+        _, _, (a, b), _ = bls_refine_streaming(G, [int(x) for x in idx], cycles=1, chains=1, seed=bseed)
+        a = np.array(a, dtype=np.int64)
+        b = np.array(b, dtype=np.int64)
+    if (len(a) == 0) or (len(b) == 0):
+        mask = rng.random(n) < 0.5
+        a = idx[mask]
+        b = idx[~mask]
+
+    args_a = (G, S, a, nl, leaf_size, ils_kicks_per_city, cut_kicks_per_city, cut_depth, int(rng.integers(1 << 31)),
+              is_parallel, parallel_level + 1)
+    args_b = (G, S, b, nl, leaf_size, ils_kicks_per_city, cut_kicks_per_city, cut_depth, int(rng.integers(1 << 31)),
+              is_parallel, parallel_level + 1)
+    if is_parallel and (parallel_level < max_parallel_level):
+        with ProcessPoolExecutor(max_workers=1, mp_context=_process_context()) as executor:
+            f = executor.submit(_decomposed_generic, *args_a)
+            cb = _decomposed_generic(*args_b)
+            ca = f.result()
+    else:
+        ca = _decomposed_generic(*args_a)
+        cb = _decomposed_generic(*args_b)
+
+    c = stitch_cycles(G, np.array(ca, dtype=np.int64), np.array(cb, dtype=np.int64), nl)
+    focus = _cut_cities_generic(nl, a, b, cut_depth)
+    tour = [int(x) for x in c] + [int(c[0])]
+    tour, _ = iterated_local_search_symmetric(tour, G, nl, cut_kicks_per_city * len(focus), True, True, 50, focus)
+    return tour[:-1]
+
+
+def _finish_decomposed(G, c, nl, is_cyclic):
+    """Closed tour -> (closed tour or open path, length). Open: drop the heaviest edge, then local search."""
+    if is_cyclic:
+        tour = c + [c[0]]
+        return tour, _path_len(np.array(tour, dtype=np.int64), G)
+    n = len(c)
+    wmax = -np.inf
+    cut = 0
+    for i in range(n):
+        w = _w_py(G, c[i], c[(i + 1) % n])
+        if w > wmax:
+            wmax = w
+            cut = i
+    path = c[cut + 1:] + c[:cut + 1]
+    path, w = iterated_local_search_symmetric(path, G, nl, 0, False, False, 50, np.empty(0, dtype=np.int64))
+    return path, w
+
+
+@njit(cache=True)
+def _w_jit(G, a, b):
+    return _w(G, a, b)
+
+
+def _w_py(G, a, b):
+    return _w_jit(G, a, b)
+
+
+def _decomposed_entry(G, S, cities, leaf_size, k_neighbors, ils_kicks_per_city, cut_kicks_per_city, cut_depth,
+                      is_cyclic, seed, is_parallel):
+    cities = np.asarray(cities, dtype=np.int64)
+    N = int(cities.max()) + 1
+    nl = _nearest_neighbor_lists_generic(G, cities, N, k_neighbors)
+    c = _decomposed_generic(G, S, cities, nl, max(8, int(leaf_size)), ils_kicks_per_city, cut_kicks_per_city,
+                            cut_depth, seed, is_parallel, 0)
+    return _finish_decomposed(G, c, nl, is_cyclic)
+
+
+def tsp_symmetric_sparse_decomposed(
+    G,
+    leaf_size=1024,
+    k_neighbors=20,
+    ils_kicks_per_city=100,
+    cut_kicks_per_city=100,
+    cut_depth=5,
+    is_cyclic=False,
+    seed=None,
+    is_parallel=True,
+):
+    """
+    tsp_symmetric_decomposed for a sparse weight matrix (scipy sparse, read as its upper triangle, absent
+    entries weighing 0 as in tsp_symmetric_sparse; or a networkx.Graph). Memory O(nnz + n k + leaf_size^2).
+    is_cyclic=False (default, like tsp_symmetric_sparse) returns an open path. Returns (path, length).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    if isinstance(G, nx.Graph):
+        nodes = list(G.nodes())
+        U = to_scipy_sparse_upper_triangular(G, nodes, len(nodes), np.float64)
+    else:
+        nodes = list(range(G.shape[0]))
+        U = sp_upper(G)
+    U = U.tocsr().astype(np.float64)
+    U.sum_duplicates()
+    U.sort_indices()
+    S = (U + U.T).tocsr()
+    Gt = (U.data, U.indptr.astype(np.int64), U.indices.astype(np.int64))
+    path, w = _decomposed_entry(Gt, S, np.arange(len(nodes)), leaf_size, k_neighbors, ils_kicks_per_city,
+                                cut_kicks_per_city, cut_depth, is_cyclic, seed, is_parallel)
+    return [nodes[x] for x in path], w
+
+
+def tsp_symmetric_streaming_decomposed(
+    G_func,
+    nodes,
+    leaf_size=1024,
+    k_neighbors=20,
+    ils_kicks_per_city=100,
+    cut_kicks_per_city=100,
+    cut_depth=5,
+    is_cyclic=False,
+    seed=None,
+    is_parallel=True,
+):
+    """
+    tsp_symmetric_decomposed for a numba-jitted symmetric weight function G_func(u, v) over nodes
+    (non-negative ints), never materialising the n x n matrix: memory O(n k + leaf_size^2).
+    is_cyclic=False (default, like tsp_symmetric_streaming) returns an open path. Returns (path, length).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    return _decomposed_entry(G_func, None, np.asarray(nodes, dtype=np.int64), leaf_size, k_neighbors,
+                             ils_kicks_per_city, cut_kicks_per_city, cut_depth, is_cyclic, seed, is_parallel)
+
+
+def sp_upper(G):
+    """Upper triangle (with the diagonal dropped) of a scipy sparse matrix given as either triangle or both."""
+    import scipy.sparse as _sp
+
+    G = _sp.csr_matrix(G)
+    U = _sp.triu(G, k=1)
+    L = _sp.tril(G, k=-1)
+    if L.nnz and not U.nnz:
+        U = L.T
+    return U.tocsr()
 
 
 @njit(cache=True)

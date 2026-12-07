@@ -10,7 +10,13 @@ from .spin_glass_solver import spin_glass_solver
 from .spin_glass_solver_sparse import spin_glass_solver_sparse
 from .spin_glass_solver_streaming import spin_glass_solver_streaming
 from .spin_glass_solver_hybrid import spin_glass_solver_hybrid
-from .tsp import tsp_symmetric, tsp_asymmetric
+from .tsp import (
+    tsp_symmetric,
+    tsp_asymmetric,
+    tsp_symmetric_decomposed,
+    tsp_symmetric_sparse_decomposed,
+    tsp_symmetric_streaming_decomposed,
+)
 from .tsp_maxcut import tsp_maxcut, tsp_maxcut_sparse, tsp_maxcut_streaming
 from .convert_tensor_network_to_tsp import convert_tensor_network_to_tsp, convert_quimb_tree_to_tsp
 from .solve_maxcut_exact import solve_maxcut_exact
