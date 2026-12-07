@@ -13,6 +13,10 @@ from .maxcut_tfim_util import (
     heuristic_threshold,
     init_thresholds,
     maxcut_hamming_cdf,
+    GREEDY_PROFILE_PASSES,
+    anneal_endpoint_cdf,
+    field_weights,
+    symmetrize_profile,
     opencl_context,
     bit_pick_u,
     resolve_seed,
@@ -41,14 +45,76 @@ def update_repulsion_choice(G_func, nodes, weights, n, node, repulsion_base):
         weights[nbr] *= repulsion_base ** (-G_func(nodes[node], nodes[nbr]))
 
 
+@njit(cache=True)
+def weighted_degrees(G_func, nodes, n):
+    d = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        acc = 0.0
+        for j in range(n):
+            if j != i:
+                acc += G_func(nodes[i], nodes[j])
+        d[i] = acc
+    return d
+
+
+@njit(cache=True)
+def greedy_cut_profile(G_func, nodes, d, n, passes, base_seed):
+    """
+    Best cut found at every subset size |S| = 0 .. n (as in maxcut_tfim.greedy_cut_profile), with
+    weights streamed from G_func: O(passes * n^2) calls.
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    scale = 0.0
+    for i in range(n):
+        scale += abs(d[i])
+    scale = 0.5 * scale / n
+    profile = np.full(n + 1, -np.inf, dtype=np.float64)
+    profile[0] = 0.0
+    gain = np.empty(n, dtype=np.float64)
+    noise = np.zeros(n, dtype=np.float64)
+    used = np.zeros(n, dtype=np.bool_)
+    for p in range(passes):
+        rng = rng_init(base_seed, 0x7FFFFFFF, p)
+        for i in range(n):
+            gain[i] = d[i]
+            used[i] = False
+            if p > 0:
+                rng, u = rng_uniform(rng)
+                noise[i] = u * scale
+        cut = 0.0
+        for m in range(1, n + 1):
+            decay = 1.0 - m / n
+            best_i = -1
+            best_v = -np.inf
+            for i in range(n):
+                if not used[i]:
+                    v = gain[i] + noise[i] * decay
+                    if v > best_v:
+                        best_v = v
+                        best_i = i
+            used[best_i] = True
+            cut += gain[best_i]
+            for i in range(n):
+                if i != best_i:
+                    gain[i] -= 2.0 * G_func(nodes[best_i], nodes[i])
+            if cut > profile[m]:
+                profile[m] = cut
+
+    return symmetrize_profile(profile)
+
+
 # Written by Elara (OpenAI custom GPT) and improved by Dan Strano
 @njit(cache=True)
-def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng):
+def local_repulsion_choice(G_func, nodes, F, repulsion_base, n, m, s, rng):
     """
-    Pick m nodes out of n with repulsion bias:
-    - High-degree nodes are already less likely
-    - After choosing a node, its neighbors' probabilities are further reduced
+    Pick m nodes out of n, Boltzmann in the exact marginal cut gain d_i - 2 w(i, S):
+    - Initial weights F = repulsion_base ** (d_i / 2) (the local field; see field_weights)
+    - After choosing a node, its neighbors' weights are multiplied by repulsion_base ** -w
+    The cut is symmetric under complement, so only the smaller side (min(m, n - m)) is built.
     """
+    if (n - m) < m:
+        m = n - m
 
     # First bit:
     node = s % n
@@ -57,7 +123,7 @@ def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng):
         used[node] = True
         return used
 
-    weights = np.ones(n, dtype=np.float64)
+    weights = F.copy()
     update_repulsion_choice(G_func, nodes, weights, n, node, repulsion_base)
 
     for _ in range(1, m - 1):
@@ -73,7 +139,7 @@ def local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng):
 
 
 @njit(parallel=True, cache=True)
-def sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies):
+def sample_round(G_func, nodes, F, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies):
     for i in prange(thread_count):
         s_offset = i * shot_segment
         for j in range(shot_segment):
@@ -82,10 +148,10 @@ def sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repul
 
             # First dimension: Hamming weight
             rng, u = rng_uniform(rng)
-            m = sample_mag_u(thresholds, u)
+            m = sample_mag_u(thresholds, u) + 1  # CDF index i is Hamming weight i + 1
 
             # Second dimension: permutation within Hamming weight
-            sample = local_repulsion_choice(G_func, nodes, repulsion_base, n, m, s, rng)
+            sample = local_repulsion_choice(G_func, nodes, F, repulsion_base, n, m, s, rng)
             energy = compute_cut_diff_between_streaming(solutions[i], sample, G_func, nodes, n)
 
             if energy > 0.0:
@@ -93,7 +159,7 @@ def sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repul
                 solutions[i] = sample
 
 
-def sample_measurement(G_func, nodes, shots, thread_count, thresholds, n, repulsion_base, is_spin_glass, base_seed, deadline):
+def sample_measurement(G_func, nodes, F, shots, thread_count, thresholds, n, repulsion_base, is_spin_glass, base_seed, deadline):
     # Rounds run from Python so a time limit can stop between them.
     shot_segment = (max(1, shots >> 1) + thread_count - 1) // thread_count
     shots = shot_segment * thread_count
@@ -112,7 +178,7 @@ def sample_measurement(G_func, nodes, shots, thread_count, thresholds, n, repuls
     while improved and (rnd == 0 or time.perf_counter() < deadline):
         improved = False
 
-        sample_round(G_func, nodes, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies)
+        sample_round(G_func, nodes, F, shot_segment, thread_count, thresholds, n, repulsion_base, base_seed, rnd, solutions, energies)
         rnd += 1
 
         best_index = np.argmax(energies)
@@ -272,18 +338,20 @@ def maxcut_tfim_streaming(
     if repulsion_base is None:
         repulsion_base = 5.0
 
-    G_min = find_G_min(G_func, nodes, n_qubits)
-
     thread_count = os.cpu_count() ** 2
 
-    J_eff, degrees = init_J_and_z(G_func, nodes, G_min, repulsion_base)
-    cum_prob = maxcut_hamming_cdf(init_thresholds(n_qubits), n_qubits, J_eff, degrees, quality, anneal_t, anneal_h)
+    base_seed = resolve_seed(seed)
 
-    degrees = None
-    J_eff = None
+    # Hamming weight: the end of the transverse-field anneal (paramagnet at h0 -> best-cut sector at h_end)
+    nodes_arr = np.asarray(nodes)
+    d = weighted_degrees(G_func, nodes_arr, n_qubits)
+    cum_prob = anneal_endpoint_cdf(
+        greedy_cut_profile(G_func, nodes_arr, d, n_qubits, GREEDY_PROFILE_PASSES, base_seed), n_qubits, quality, anneal_t, anneal_h
+    )
+    F = field_weights(d, repulsion_base)
 
     best_solution, best_value = sample_measurement(
-        G_func, nodes, shots, thread_count, cum_prob, n_qubits, repulsion_base, is_spin_glass, resolve_seed(seed), deadline
+        G_func, nodes, F, shots, thread_count, cum_prob, n_qubits, repulsion_base, is_spin_glass, base_seed, deadline
     )
 
     bit_string, l, r = get_cut(best_solution, nodes, n_qubits)

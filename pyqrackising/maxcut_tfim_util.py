@@ -683,15 +683,19 @@ def probability_by_hamming_weight(J, h, z, theta, t, n_bias, omega=1.5 * np.pi):
 
     p = 2.0 ** (abs(J / h) - 1.0) * (1.0 + np.sin(theta - theta_c) * np.cos(omega * J * t + theta) / (1.0 + np.sqrt(t))) - 0.5
 
+    # Geometric bias 2^(-p (q + 1) / n_bias), normalized below. Written relative to its largest term
+    # (q = 0 for p >= 0, q = n_bias - 1 for p < 0), so it cannot underflow to all zeros (and then NaN)
+    # when p is large, as it is late in an anneal where h -> 0 and 2^|J / h| grows without bound; the
+    # normalized result is identical wherever the old running product did not underflow.
     bias = np.empty(n_bias, dtype=np.float64)
-    factor = 2.0 ** -(p / n_bias)
-    result = 1.0
-    for q in range(n_bias):
-        result *= factor
-        bias[q] = result
-
-    if (result == 0.0) or np.isnan(result) or np.isinf(result):
-        print("[WARN]: probability_by_hamming_weight() went below maximum precision.")
+    if not np.isfinite(p):
+        bias[:] = 0.0
+        bias[0 if p > 0 else n_bias - 1] = 1.0
+    else:
+        slope = -p / n_bias
+        top = 0.0 if slope <= 0.0 else slope * (n_bias - 1)
+        for q in range(n_bias):
+            bias[q] = 2.0 ** (slope * q - top)
 
     if J > 0.0:
         bias = bias[::-1]
@@ -699,6 +703,85 @@ def probability_by_hamming_weight(J, h, z, theta, t, n_bias, omega=1.5 * np.pi):
     # Apply time-dependent envelope: maximum differential at small t,
     # recovers original distribution as t -> inf.
     return _apply_time_envelope(bias / bias.sum(), t, n_bias - 1)
+
+
+@njit(cache=True)
+def anneal_endpoint_cdf(cut_profile, n_qubits, quality, anneal_t, anneal_h):
+    """
+    Hamming-weight CDF at the end of a transverse-field anneal, over k = 1 .. n - 1 (index k - 1).
+
+    H(t) = -h(t) sum X_i + H_cut, with h(t) falling linearly from h0 = anneal_h * anneal_t to
+    h_end = h0 / 2^quality (the last finite-difference step). At h0 the state is the paramagnet,
+    whose Hamming weight is Binomial(n, 1/2); as h -> h_end it settles into the classical
+    ground-state sector, weighted by the best cut reachable at each Hamming weight. Endpoint:
+        log P(k) = (h_end / h0) log Binomial(n, 1/2)(k) + (C(k) - max C) / h_end
+    with C(k) the best cut found with |S| = k (cut_profile, symmetric under k -> n - k).
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    h0 = abs(anneal_h) * anneal_t
+    h_end = h0 / (1 << quality)
+    if h_end < epsilon:
+        h_end = epsilon
+    ratio = (h_end / h0) if h0 > epsilon else 0.0
+    n_bias = n_qubits - 1
+    lp = np.empty(n_bias, dtype=np.float64)
+    c_max = -np.inf
+    for k in range(1, n_qubits):
+        if cut_profile[k] > c_max:
+            c_max = cut_profile[k]
+    lgn = math.lgamma(n_qubits + 1.0) - n_qubits * math.log(2.0)
+    for k in range(1, n_qubits):
+        log_binom = lgn - math.lgamma(k + 1.0) - math.lgamma(n_qubits - k + 1.0)
+        lp[k - 1] = ratio * log_binom + (cut_profile[k] - c_max) / h_end
+    lp -= lp.max()
+    cum_prob = np.empty(n_bias, dtype=np.float64)
+    tot = 0.0
+    for i in range(n_bias):
+        tot += math.exp(lp[i])
+        cum_prob[i] = tot
+    for i in range(n_bias):
+        cum_prob[i] /= tot
+    cum_prob[-1] = 1.0
+
+    return cum_prob
+
+
+@njit(cache=True)
+def symmetrize_profile(cut_profile):
+    """A cut equals the cut of its complement: C(k) = C(n - k)."""
+    n = cut_profile.shape[0] - 1
+    for k in range(n + 1):
+        if cut_profile[n - k] > cut_profile[k]:
+            cut_profile[k] = cut_profile[n - k]
+    return cut_profile
+
+
+GREEDY_PROFILE_PASSES = 8
+
+
+@njit(cache=True)
+def field_weights(weighted_degrees, repulsion_base):
+    """
+    Initial sampler weights from the local (longitudinal) field. At fixed |S|, cut(S) = sum_{i in S} d_i
+    - 2 w(S, S) exactly, so adding node i changes the cut by d_i - 2 w(i, S). The sampler's repulsion
+    multiplies by repulsion_base ** -w(i, j) per chosen neighbour j; starting from
+    repulsion_base ** (d_i / 2) makes each pick Boltzmann in the exact marginal cut gain, with
+    beta = ln(repulsion_base) / 2. (Shifted by max d so nothing overflows; constant on regular graphs.)
+
+    Authors: Claude (Anthropic) and D. Strano
+    """
+    n = weighted_degrees.shape[0]
+    out = np.ones(n, dtype=np.float64)
+    if abs(1.0 - repulsion_base) <= epsilon:
+        return out
+    half_log_base = 0.5 * math.log(repulsion_base)
+    d_max = weighted_degrees.max()
+    for i in range(n):
+        out[i] = math.exp(half_log_base * (weighted_degrees[i] - d_max))
+        if out[i] < 1e-300:
+            out[i] = 1e-300
+    return out
 
 
 @njit(cache=True)
@@ -722,11 +805,15 @@ def maxcut_hamming_cdf(hamming_prob, n_qubits, J_func, degrees, quality, tot_t, 
         h_t = h_mult * (tot_t - t)
         bias = probability_by_hamming_weight(J_eff, h_t, z, theta_eff, t, n_bias, omega)
         last_bias = probability_by_hamming_weight(J_eff, h_t, z, theta_eff, tm1, n_bias, omega)
-        hamming_prob += bias - last_bias
+        # Each qubit contributes 1/n of the change in the whole register's Hamming-weight distribution
+        # (mean field). Summing full-register changes over all n qubits overcounted them n-fold, drove
+        # entries far negative, and the uniform shift that followed made the result ~uniform in k.
+        hamming_prob += (bias - last_bias) / n_qubits
 
-    p_min = hamming_prob.min()
-    if p_min < 0:
-        hamming_prob -= p_min
+    # Negative entries are model error, not probability: clip them (a uniform shift adds mass to every k).
+    for k in range(n_bias):
+        if hamming_prob[k] < 0.0:
+            hamming_prob[k] = 0.0
     hamming_prob /= hamming_prob.sum() - (hamming_prob[0] + hamming_prob[-1])
     tot_prob = 0.0
     n_bias -= 2
