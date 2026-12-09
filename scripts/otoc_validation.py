@@ -10,10 +10,11 @@ import sys
 
 from collections import Counter
 
+from pyqrack import QrackSimulator
+
 from qiskit import QuantumCircuit
 from qiskit.circuit.library import RZZGate, RXGate
 from qiskit.compiler import transpile
-from qiskit_aer.backends import AerSimulator
 from qiskit.quantum_info import Statevector
 from qiskit.transpiler import CouplingMap
 
@@ -31,8 +32,10 @@ def factor_width(width, is_transpose=False):
 
 
 # By Elara (the custom OpenAI GPT)
-def trotter_step(circ, qubits, lattice_shape, J, h, dt):
+def trotter_step(n_qubits, lattice_shape, J, h, dt):
+    circ = QuantumCircuit(n_qubits)
     n_rows, n_cols = lattice_shape
+    qubits = list(range(n_qubits))
 
     # First half of transverse field term
     for q in qubits:
@@ -44,19 +47,35 @@ def trotter_step(circ, qubits, lattice_shape, J, h, dt):
             circ.append(RZZGate(2 * J * dt), [q1, q2])
 
     # Layer 1: horizontal pairs (even rows)
-    horiz_pairs = [(r * n_cols + c, r * n_cols + (c + 1) % n_cols) for r in range(n_rows) for c in range(0, n_cols, 2)]
+    horiz_pairs = [
+        (r * n_cols + c, r * n_cols + (c + 1) % n_cols)
+        for r in range(n_rows)
+        for c in range(0, n_cols, 2)
+    ]
     add_rzz_pairs(horiz_pairs)
 
     # Layer 2: horizontal pairs (odd rows)
-    horiz_pairs = [(r * n_cols + c, r * n_cols + (c + 1) % n_cols) for r in range(n_rows) for c in range(1, n_cols, 2)]
+    horiz_pairs = [
+        (r * n_cols + c, r * n_cols + (c + 1) % n_cols)
+        for r in range(n_rows)
+        for c in range(1, n_cols, 2)
+    ]
     add_rzz_pairs(horiz_pairs)
 
     # Layer 3: vertical pairs (even columns)
-    vert_pairs = [(r * n_cols + c, ((r + 1) % n_rows) * n_cols + c) for r in range(1, n_rows, 2) for c in range(n_cols)]
+    vert_pairs = [
+        (r * n_cols + c, ((r + 1) % n_rows) * n_cols + c)
+        for r in range(1, n_rows, 2)
+        for c in range(n_cols)
+    ]
     add_rzz_pairs(vert_pairs)
 
     # Layer 4: vertical pairs (odd columns)
-    vert_pairs = [(r * n_cols + c, ((r + 1) % n_rows) * n_cols + c) for r in range(0, n_rows, 2) for c in range(n_cols)]
+    vert_pairs = [
+        (r * n_cols + c, ((r + 1) % n_rows) * n_cols + c)
+        for r in range(0, n_rows, 2)
+        for c in range(n_cols)
+    ]
     add_rzz_pairs(vert_pairs)
 
     # Second half of transverse field term
@@ -105,13 +124,15 @@ def calc_stats(ideal_probs, patch_probs, depth):
         "xeb": float(xeb),
         "hog_prob": float(hog_prob),
         "l2_dist": float(l2_dist),
-        "l2_dist_vs_uniform_random": float(l2_dist_random),
+        "l2_dist_vs_uniform_random": float(l2_dist_random)
     }
 
 
 # By Elara (OpenAI custom GPT)
 def hamming_distance(s1, s2, n):
-    return sum(ch1 != ch2 for ch1, ch2 in zip(int_to_bitstring(s1, n), int_to_bitstring(s2, n)))
+    return sum(
+        ch1 != ch2 for ch1, ch2 in zip(int_to_bitstring(s1, n), int_to_bitstring(s2, n))
+    )
 
 
 # From https://stackoverflow.com/questions/13070461/get-indices-of-the-top-n-values-of-a-list#answer-38835860
@@ -125,11 +146,11 @@ def top_n(n, a):
 def act_string(otoc, string):
     for i in range(len(string)):
         match string[i]:
-            case "X":
+            case 'X':
                 otoc.x(i)
-            case "Y":
+            case 'Y':
                 otoc.y(i)
-            case "Z":
+            case 'Z':
                 otoc.z(i)
             case _:
                 pass
@@ -143,6 +164,7 @@ def main():
     omega = 1.5
 
     J, h, dt, z = -1.0, 2.0, 0.125, 4
+    theta = 0.0
     cycles = 3
 
     if len(sys.argv) > 1:
@@ -165,21 +187,23 @@ def main():
     qubits = list(range(n_qubits))
 
     # Set the initial temperature by theta.
-    ising = QuantumCircuit(n_qubits)
+    otoc = QuantumCircuit(n_qubits)
+    for q in range(n_qubits):
+        otoc.ry(theta, q)
     # Add the forward-in-time Trotter steps
+    ising = QuantumCircuit(n_qubits)
     for d in range(depth):
-        trotter_step(ising, qubits, (n_rows, n_cols), J, h, dt)
+        ising &= trotter_step(n_qubits, (n_rows, n_cols), J, h, dt)
     ising_dag = ising.inverse()
 
     # 1/8 butterfly qubits
-    ops = ["X", "Y", "Z"]
+    ops = ['X', 'Y', 'Z']
     pauli_strings = []
 
-    otoc = QuantumCircuit(n_qubits)
     for cycle in range(cycles):
         otoc &= ising
         # Add the out-of-time-order perturbation
-        string = ["I"] * n_qubits
+        string = ['I'] * n_qubits
         butterfly_qubits = np.random.choice(qubits, size=butterfly_count, replace=False)
         for b in butterfly_qubits:
             string[b] = np.random.choice(ops)
@@ -192,31 +216,25 @@ def main():
             act_string(otoc, string)
 
     # Compile OTOC for Qiskit Aer
-    control = AerSimulator(method="statevector")
-    otoc = transpile(otoc, optimization_level=3, backend=control)
-
-    otoc.save_statevector()
-    job = control.run(otoc)
-    control_probs = Statevector(job.result().get_statevector()).probabilities()
-
-    shots = 1 << (n_qubits + 2)
-    experiment_probs = dict(
-        Counter(
-            generate_otoc_samples(
-                n_qubits=n_qubits,
-                J=J,
-                h=h,
-                z=z,
-                theta=0,
-                t=dt * depth,
-                shots=shots,
-                pauli_strings=pauli_strings,
-            )
-        )
+    otoc = transpile(
+        otoc,
+        optimization_level=2,
+        basis_gates=QrackSimulator.get_qiskit_basis_gates()
     )
-    experiment_probs = {k: v / shots for k, v in experiment_probs.items()}
 
-    print(calc_stats(control_probs, experiment_probs, depth))
+    sim = QrackSimulator(n_qubits)
+    sim.run_qiskit_circuit(otoc, shots=0)
+    control_probs = sim.out_probs()
+
+    shots = 1 << min(10, n_qubits + 2)
+    experiment_probs = dict(Counter(generate_otoc_samples(n_qubits=n_qubits, J=J, h=h, z=z, theta=theta, t=dt*depth, shots=shots, pauli_strings=pauli_strings)))
+    experiment_probs = { k: v / shots for k, v in experiment_probs.items() }
+
+    print(calc_stats(
+        control_probs,
+        experiment_probs,
+        depth
+    ))
 
     print(pauli_strings)
 
